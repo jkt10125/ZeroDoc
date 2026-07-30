@@ -1,0 +1,15 @@
+===============================================================================
+        DESIGN NOTE: See design.md for the authoritative design document.
+        This file is kept for reference; design.md is the single source of
+        truth for ZeroJSONDB architecture, data structures, and performance.
+===============================================================================
+
+Key updates reflected in design.md:
+  - DocumentStore uses Vector<Entry> (linear scan), NOT a hash map
+  - DocumentStore has zero thread safety (no locks, no atomics)
+  - WAL is opt-in (CLI only), NOT active in server or library by default
+  - Server is single-threaded; all clients serialized through one accept loop
+  - Nagle's Algorithm + Delayed ACK deadlock fix (TCP_NODELAY)
+  - Main-connection deadlock fix (QUIT before stress test)
+  - Performance table comparing all 6 backends (custom/std lib, server, SQLite,
+    RedisJSON, Dragonfly)
