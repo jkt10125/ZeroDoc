@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <iostream>
 
+namespace zerodb {
+namespace custom {
 
 /*
  * NOTE: This version of Allocator is thread safe but it comes
@@ -179,3 +181,6 @@ struct Allocator
         }
     }
 };
+
+} // namespace custom
+} // namespace zerodb

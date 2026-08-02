@@ -6,6 +6,9 @@
 #include <type_traits>
 #include <utility>
 
+namespace zerodb {
+namespace stl {
+
 template <typename T, typename Allocator = DefaultAllocator>
 class Vector
 {
@@ -57,3 +60,6 @@ public:
     Vector &operator=(const Vector &) = default;
     Vector &operator=(Vector &&) = default;
 };
+
+} // namespace stl
+} // namespace zerodb

@@ -17,7 +17,8 @@
 #include <arpa/inet.h>
 
 #if defined(USE_STD)
-  #include "std/WalWriter.hpp"
+  #include "zerodb/stl/all.hpp"
+  using namespace zerodb::stl;
   static const char *BACKEND_NAME = "STD";
 #elif defined(REDIS_BENCH) || defined(DRAGONFLY_BENCH)
   #include "/tmp/redis-7.2.0/deps/hiredis/hiredis.h"
@@ -31,7 +32,8 @@
 #elif defined(ZERODB_SERVER_BENCH)
   static const char *BACKEND_NAME = "ZERODB_SERVER";
 #else
-  #include "custom/WalWriter.hpp"
+  #include "zerodb/custom/all.hpp"
+  using namespace zerodb::custom;
   static const char *BACKEND_NAME = "CUSTOM";
 #endif
 
@@ -52,7 +54,7 @@ struct Stats {
         for (auto v : samples) sum += v;
         double mean = sum / n;
         printf("  %-30s  cnt=%7d  p50=%9.1f  p99=%9.1f  p99.9=%9.1f  max=%9.1f  mean=%9.1f  (ns)\n",
-               label, (int)n, p50, p99, p999, pmax, mean);
+               label, count, p50, p99, p999, pmax, mean);
     }
 };
 
@@ -60,6 +62,11 @@ static double now_ns() {
     return (double)std::chrono::duration_cast<std::chrono::nanoseconds>(
         Clock::now().time_since_epoch()).count();
 }
+
+// Batch size for timing in-process ops. The macOS clock ticks at ~42ns, so
+// ops faster than one tick would read as 0. Timing TIMER_BATCH ops together
+// and dividing gives effective sub-tick resolution.
+static constexpr int TIMER_BATCH = 16;
 
 // ============================================================
 // JSON payloads
@@ -91,7 +98,7 @@ static const char *JSON_DEEP =
     "{\"val\":1}}}}}}}}}}}}}}}}}}}}}}";
 
 // ============================================================
-// ZeroJSONDB benchmarks
+// ZeroDB benchmarks
 // ============================================================
 
 #if !defined(REDIS_BENCH) && !defined(ZERODB_SERVER_BENCH) && !defined(DRAGONFLY_BENCH)
@@ -161,10 +168,10 @@ static void bench_read() {
         Stats s;
         const int REP = 100000;
         for (int i = 0; i < 1000; i++) store.get(c.k, c.p); // warm
-        for (int i = 0; i < REP; i++) {
+        for (int i = 0; i < REP / TIMER_BATCH; i++) {
             double t0 = now_ns();
-            store.get(c.k, c.p);
-            s.add(now_ns() - t0);
+            for (int j = 0; j < TIMER_BATCH; j++) store.get(c.k, c.p);
+            s.add((now_ns() - t0) / TIMER_BATCH);
         }
         s.report(c.label, REP);
     }
@@ -186,22 +193,24 @@ static void bench_write() {
         // Shallow SET
         store.set_doc("w", parse_one("{}"));
         Stats s_shallow;
-        for (int i = 0; i < REP; i++) {
-            JsonNode *v = parse_one("42");
+        for (int i = 0; i < REP / TIMER_BATCH; i++) {
+            JsonNode *vals[TIMER_BATCH];
+            for (int j = 0; j < TIMER_BATCH; j++) vals[j] = parse_one("42");
             double t0 = now_ns();
-            store.set("w", "x", v);
-            s_shallow.add(now_ns() - t0);
+            for (int j = 0; j < TIMER_BATCH; j++) store.set("w", "x", vals[j]);
+            s_shallow.add((now_ns() - t0) / TIMER_BATCH);
         }
         s_shallow.report("shallow set", REP);
 
         // Nested SET (auto-create intermediates on first call)
         store.set_doc("w", parse_one("{}"));
         Stats s_nested;
-        for (int i = 0; i < REP; i++) {
-            JsonNode *v = parse_one("\"deep\"");
+        for (int i = 0; i < REP / TIMER_BATCH; i++) {
+            JsonNode *vals[TIMER_BATCH];
+            for (int j = 0; j < TIMER_BATCH; j++) vals[j] = parse_one("\"deep\"");
             double t0 = now_ns();
-            store.set("w", "a.b.c.d.e", v);
-            s_nested.add(now_ns() - t0);
+            for (int j = 0; j < TIMER_BATCH; j++) store.set("w", "a.b.c.d.e", vals[j]);
+            s_nested.add((now_ns() - t0) / TIMER_BATCH);
         }
         s_nested.report("nested set (5 levels, auto-create)", REP);
 
@@ -227,20 +236,22 @@ static void bench_stress() {
         store.set_doc(key, parse_one("{}"));
 
         std::mt19937 rng{(unsigned int)(tid * 12345)};
-        for (int i = 0; i < OPS_PER_THREAD; i++) {
-            int op = rng() % 3;
-            char path[32];
-            std::sprintf(path, "p%d", (int)(rng() % 10));
+        for (int i = 0; i < OPS_PER_THREAD / TIMER_BATCH; i++) {
             double t0 = now_ns();
-            if (op == 0) {
-                JsonNode *v = parse_one("1");
-                store.set(key, path, v);
-            } else if (op == 1) {
-                store.get(key, path);
-            } else {
-                store.del(key, path);
+            for (int j = 0; j < TIMER_BATCH; j++) {
+                int op = rng() % 3;
+                char path[32];
+                std::sprintf(path, "p%d", (int)(rng() % 10));
+                if (op == 0) {
+                    JsonNode *v = parse_one("1");
+                    store.set(key, path, v);
+                } else if (op == 1) {
+                    store.get(key, path);
+                } else {
+                    store.del(key, path);
+                }
             }
-            total_time.fetch_add((long long)(now_ns() - t0));
+            total_time.fetch_add((long long)((now_ns() - t0) / TIMER_BATCH));
         }
         total_ops += OPS_PER_THREAD;
     };
@@ -353,7 +364,7 @@ struct ZeroDBConn {
 // ============================================================
 
 int main() {
-    printf("=== ZeroJSONDB Benchmark: %s ===\n", BACKEND_NAME);
+    printf("=== ZeroDB Benchmark: %s ===\n", BACKEND_NAME);
 
 #if !defined(REDIS_BENCH) && !defined(DRAGONFLY_BENCH)
   #ifdef ZERODB_SERVER_BENCH

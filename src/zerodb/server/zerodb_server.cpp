@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <cstdint>
 #include <cerrno>
+#include <thread>
 
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -11,11 +12,11 @@
 #include <netinet/tcp.h>
 
 #if defined(USE_STD)
-  #include "std/WalWriter.hpp"
-  #include "std/JsonSerialize.hpp"
+  #include "zerodb/stl/all.hpp"
+  using namespace zerodb::stl;
 #else
-  #include "custom/WalWriter.hpp"
-  #include "custom/JsonSerialize.hpp"
+  #include "zerodb/custom/all.hpp"
+  using namespace zerodb::custom;
 #endif
 
 // ---- Raw I/O helpers ----
@@ -82,7 +83,13 @@ static const char *next_token(const char *p, char *out, size_t out_size) {
 
 // ---- Per-connection handler ----
 
-static void handle_client(int fd, DocumentStore<> &store) {
+static void wal_push(WalWriter *wal, WalEntry &&e) {
+    if (!wal) return;
+    while (!wal->buffer().try_push(std::move(e)))
+        std::this_thread::yield();
+}
+
+static void handle_client(int fd, DocumentStore<> &store, WalWriter *wal) {
     ReadBuf rbuf(fd);
     char line[65536 + 256];
     while (rbuf.read_line(line, sizeof(line))) {
@@ -117,6 +124,7 @@ static void handle_client(int fd, DocumentStore<> &store) {
                 store.set_doc(key, empty);
             }
             store.set(key, path, val);
+            wal_push(wal, WalEntry{OpCode::SET, String<>(key), String<>(path), String<>(val_start)});
             write_str(fd, "OK\n");
             continue;
         }
@@ -145,6 +153,7 @@ static void handle_client(int fd, DocumentStore<> &store) {
             p = next_token(p, path, sizeof(path));
             if (!*path) { write_str(fd, "ERR missing path\n"); continue; }
             bool ok = store.del(key, path);
+            if (ok) wal_push(wal, WalEntry{OpCode::DEL, String<>(key), String<>(path), String<>()});
             write_str(fd, ok ? "OK\n" : "ERR\n");
             continue;
         }
@@ -159,6 +168,7 @@ static void handle_client(int fd, DocumentStore<> &store) {
 int main(int argc, char **argv) {
     int port = 6380;
     if (argc >= 2) port = atoi(argv[1]);
+    const char *wal_path = (argc >= 3 && argv[2][0] != '\0') ? argv[2] : nullptr;
 
     int server_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (server_fd < 0) { perror("socket"); return 1; }
@@ -181,10 +191,18 @@ int main(int argc, char **argv) {
         perror("listen"); close(server_fd); return 1;
     }
 
-    fprintf(stderr, "zeroJSONDB server listening on port %d\n", port);
+    fprintf(stderr, "ZeroDB server listening on port %d\n", port);
     fflush(stderr);
 
     DocumentStore<> store;
+    WalWriter wal;
+    if (wal_path)
+    {
+        WalWriter::recover(wal_path, store);
+        wal.start(wal_path);
+        fprintf(stderr, "ZeroDB WAL enabled: %s\n", wal_path);
+        fflush(stderr);
+    }
 
     while (true) {
         struct sockaddr_in client_addr;
@@ -196,7 +214,7 @@ int main(int argc, char **argv) {
         }
         int nodelay = 1;
         setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-        handle_client(client_fd, store);
+        handle_client(client_fd, store, wal_path ? &wal : nullptr);
     }
 
     close(server_fd);

@@ -1,10 +1,8 @@
-#pragma once
-
-#include "JsonNode.hpp"
-
 #include <charconv>
 #include <cstring>
 #include <cstdint>
+
+ZERODB_CORE_BEGIN
 
 static inline uint32_t fnv1a_hash(const char *s, size_t len)
 {
@@ -336,3 +334,5 @@ private:
         return node;
     }
 };
+
+ZERODB_CORE_END

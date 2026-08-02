@@ -2,6 +2,9 @@
 
 #include <cstddef>
 
+namespace zerodb {
+namespace stl {
+
 template <typename Key>
 struct DefaultComparator
 {
@@ -26,3 +29,6 @@ struct DefaultAllocator
         return true;
     }
 };
+
+} // namespace stl
+} // namespace zerodb

@@ -4,6 +4,9 @@
 #include <string>
 #include <cstring>
 
+namespace zerodb {
+namespace stl {
+
 template <typename Allocator = DefaultAllocator>
 class String
 {
@@ -42,3 +45,6 @@ public:
     String &operator=(const String &) = default;
     String &operator=(String &&) = default;
 };
+
+} // namespace stl
+} // namespace zerodb

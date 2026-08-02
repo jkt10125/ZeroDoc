@@ -1,6 +1,6 @@
-#pragma once
-
 #include <cstdint>
+
+ZERODB_CORE_BEGIN
 
 enum class JsonType : uint8_t
 {
@@ -13,3 +13,5 @@ enum class JsonType : uint8_t
 };
 
 struct JsonNode;
+
+ZERODB_CORE_END

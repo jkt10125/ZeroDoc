@@ -1,5 +1,5 @@
-#include "custom/WalWriter.hpp"
-#include "custom/JsonSerialize.hpp"
+#include "zerodb/custom/all.hpp"
+using namespace zerodb::custom;
 #include <cstdio>
 #include <cstring>
 
@@ -15,7 +15,7 @@ static void run_repl()
     WalWriter wal;
     bool wal_active = false;
 
-    fprintf(stdout, "ZeroDoc CLI (custom variant). Type QUIT to exit.\n");
+    fprintf(stdout, "ZeroDB CLI (custom variant). Type QUIT to exit.\n");
     fflush(stdout);
 
     char line[4096];

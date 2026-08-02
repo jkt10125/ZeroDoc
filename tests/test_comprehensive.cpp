@@ -7,10 +7,11 @@
 #include <cstdlib>
 
 #ifdef USE_STD
-#include "std/WalWriter.hpp"
+#include "zerodb/stl/all.hpp"
+using namespace zerodb::stl;
 #else
-#include "custom/WalWriter.hpp"
-#include "custom/Allocator.hpp"
+#include "zerodb/custom/all.hpp"
+using namespace zerodb::custom;
 #endif
 
 static int g_tests = 0;

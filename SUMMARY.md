@@ -1,4 +1,4 @@
-# ZeroJSONDB Benchmark Summary
+# ZeroDB Benchmark Summary
 
 ## Architecture
 
@@ -69,11 +69,11 @@
 ### Prerequisites
 
 ```bash
-# Server rebuilds use `-Icustom` or `-Istd` to select the DocumentStore variant.
-# Custom variant (struct-based, default):
-#   compile with: -Icustom
-# Std variant (std::variant-based):
-#   compile with: -Istd -DUSE_STD
+# Variants live in separate namespaces: zerodb::custom and zerodb::stl.
+# Each variant is pulled in via its umbrella header:
+#   #include "zerodb/custom/all.hpp"  -> namespace zerodb::custom
+#   #include "zerodb/stl/all.hpp"     -> namespace zerodb::stl
+# All builds use -I src so those includes resolve.
 ```
 
 ### 1. In-Process ZDB Library Benchmark (custom)
@@ -81,7 +81,7 @@
 Compiles `benchmark.cpp` with the CUSTOM `DocumentStore`:
 
 ```bash
-g++ -std=c++17 -O2 -I. -Icustom -o /tmp/benchmark tests/benchmark.cpp -lpthread
+g++ -std=c++17 -O2 -I src -o /tmp/benchmark tests/benchmark.cpp -lpthread
 /tmp/benchmark
 ```
 
@@ -92,7 +92,7 @@ Tests: parse throughput, read latency (10 path patterns × 100k ops), write late
 Same test suite, std variant:
 
 ```bash
-g++ -std=c++17 -O2 -I. -Istd -o /tmp/benchmark_std tests/benchmark.cpp -lpthread -DUSE_STD
+g++ -std=c++17 -O2 -I src -o /tmp/benchmark_std tests/benchmark.cpp -lpthread -DUSE_STD
 /tmp/benchmark_std
 ```
 
@@ -102,11 +102,11 @@ Start server, then run server benchmark:
 
 ```bash
 # Terminal 1: start server (custom variant)
-g++ -std=c++17 -O2 -I. -Icustom -o /tmp/zerodb_server src/zerodb_server.cpp -lpthread
+g++ -std=c++17 -O2 -I src -o /tmp/zerodb_server src/zerodb/server/zerodb_server.cpp -lpthread
 /tmp/zerodb_server 6380 &
 
 # Terminal 2: run server benchmark
-g++ -std=c++17 -O2 -I. -Icustom -o /tmp/benchmark_server tests/benchmark.cpp -lpthread -DZERODB_SERVER_BENCH
+g++ -std=c++17 -O2 -I src -o /tmp/benchmark_server tests/benchmark.cpp -lpthread -DZERODB_SERVER_BENCH
 /tmp/benchmark_server
 ```
 
@@ -116,11 +116,11 @@ Tests: read latency (10 patterns × 5k ops), write latency (root + nested, 5k op
 
 ```bash
 # Terminal 1: start std variant server
-g++ -std=c++17 -O2 -I. -Istd -o /tmp/zerodb_server_std src/zerodb_server.cpp -lpthread -DUSE_STD
+g++ -std=c++17 -O2 -I src -o /tmp/zerodb_server_std src/zerodb/server/zerodb_server.cpp -lpthread -DUSE_STD
 /tmp/zerodb_server_std 6382 &
 
 # Terminal 2: run std server benchmark
-g++ -std=c++17 -O2 -I. -Istd -o /tmp/benchmark_server_std tests/benchmark.cpp -lpthread -DUSE_STD -DZERODB_SERVER_BENCH -DZDB_PORT=6382
+g++ -std=c++17 -O2 -I src -o /tmp/benchmark_server_std tests/benchmark.cpp -lpthread -DUSE_STD -DZERODB_SERVER_BENCH -DZDB_PORT=6382
 /tmp/benchmark_server_std
 ```
 
@@ -135,7 +135,7 @@ unzip -d /tmp /tmp/sqlite-amalgamation-3450200.zip
 gcc -c -O2 /tmp/sqlite-amalgamation-3450200/sqlite3.c -o /tmp/sqlite3.o -lpthread -ldl
 
 # Compile and run embedded benchmark:
-g++ -std=c++17 -O2 -I. -Icustom -o /tmp/bench_embedded tests/bench_embedded.cpp -lpthread /tmp/sqlite3.o
+g++ -std=c++17 -O2 -I src -o /tmp/bench_embedded tests/bench_embedded.cpp -lpthread /tmp/sqlite3.o
 /tmp/bench_embedded
 ```
 
@@ -145,7 +145,7 @@ Tests: ZDB library read latency (6 patterns × 100k ops), SQLite read latency (6
 
 ```bash
 # Redis with RedisJSON module must be running on port 6379
-g++ -std=c++17 -O2 -I. -Icustom -o /tmp/bench_redis tests/bench_redis.cpp -lpthread
+g++ -std=c++17 -O2 -I src -o /tmp/bench_redis tests/bench_redis.cpp -lpthread
 /tmp/bench_redis
 ```
 

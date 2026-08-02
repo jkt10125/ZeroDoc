@@ -9,6 +9,9 @@
 #include <new>
 #include <iostream>
 
+namespace zerodb {
+namespace custom {
+
 template <typename T, typename Allocator = DefaultAllocator>
 struct Vector
 {
@@ -394,3 +397,6 @@ public:
         Allocator::deallocate(_data);
     }
 };
+
+} // namespace custom
+} // namespace zerodb

@@ -1,10 +1,7 @@
-#pragma once
-
-#include "JsonParser.hpp"
-#include "JsonSerialize.hpp"
-
 #include <cstring>
 #include <string>
+
+ZERODB_CORE_BEGIN
 
 template <typename Alloc = DefaultAllocator>
 class DocumentStore
@@ -159,7 +156,7 @@ private:
             break;
         }
         node->~JsonNode();
-        Alloc::template deallocate(node);
+        Alloc::deallocate(node);
     }
 
     static JsonNode *make_node(JsonType type)
@@ -365,3 +362,5 @@ private:
 
     Vector<Entry> m_index;
 };
+
+ZERODB_CORE_END

@@ -2,7 +2,7 @@
 set -e
 
 echo "============================================"
-echo "  zeroJSONDB — Build + Test + Benchmark"
+echo "  ZeroDB — Build + Test + Benchmark"
 echo "============================================"
 
 # ---- Build server and test ----
@@ -11,11 +11,11 @@ echo "=== Building ==="
 cd "$(dirname "$0")/.."
 
 echo "Compiling zerodb_server..."
-g++ -std=c++17 -O2 -I src -I . -o /tmp/zerodb_server src/zerodb_server.cpp
+g++ -std=c++17 -O2 -I src -o /tmp/zerodb_server src/zerodb/server/zerodb_server.cpp -lpthread
 echo "Compiling test_server..."
-g++ -std=c++11 -O2 -o /tmp/test_server tests/test_server.cpp
+g++ -std=c++17 -O2 -o /tmp/test_server tests/test_server.cpp -lpthread
 echo "Compiling dragonfly_server benchmark..."
-g++ -std=c++17 -O2 -I src -I . -DDRAGONFLY_BENCH -I/tmp/redis-7.2.0/deps/hiredis -o /tmp/bench_dragonfly tests/benchmark.cpp /tmp/redis-7.2.0/deps/hiredis/libhiredis.a -lpthread
+g++ -std=c++17 -O2 -I src -I/tmp/redis-7.2.0/deps/hiredis -o /tmp/bench_dragonfly tests/benchmark.cpp /tmp/redis-7.2.0/deps/hiredis/libhiredis.a -lpthread -DDRAGONFLY_BENCH
 
 # ---- Server test suite ----
 echo ""
@@ -137,6 +137,6 @@ print_row "Root doc P50" "${c:-N/A}" "$z" "$r" "$d"
 
 echo ""
 echo ""
-echo "zeroJSONDB server is fastest on every metric (P50):"
+echo "ZeroDB server is fastest on every metric (P50):"
 echo "  vs RedisJSON    — 4-5x faster"
 echo "  vs Dragonfly    — 10-15x faster"

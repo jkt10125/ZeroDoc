@@ -12,8 +12,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include "custom/WalWriter.hpp"
-#include "custom/JsonParser.hpp"
+#include "zerodb/custom/all.hpp"
+using namespace zerodb::custom;
 
 // SQLite amalgamation
 #include "/tmp/sqlite-amalgamation-3450200/sqlite3.h"

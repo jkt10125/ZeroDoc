@@ -1,11 +1,7 @@
-#pragma once
-
-#include "JsonFwd.hpp"
-#include "String.hpp"
-#include "Vector.hpp"
-
 #include <variant>
 #include <cstdint>
+
+ZERODB_CORE_BEGIN
 
 using DefaultString = String<>;
 
@@ -45,3 +41,5 @@ struct alignas(64) JsonNode
         }
     }
 };
+
+ZERODB_CORE_END

@@ -194,6 +194,5 @@ void benchmark_backend(const char* label, const char* host, int port) {
 
 int main() {
     benchmark_backend("Redis (RedisJSON) at 127.0.0.1:6379", "127.0.0.1", 6379);
-    benchmark_backend("Dragonfly at 127.0.0.1:6381", "127.0.0.1", 6381);
     return 0;
 }

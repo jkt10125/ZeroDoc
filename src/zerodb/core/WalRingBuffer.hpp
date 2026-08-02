@@ -1,10 +1,8 @@
-#pragma once
-
-#include "String.hpp"
-
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+
+ZERODB_CORE_BEGIN
 
 enum class OpCode : uint8_t
 {
@@ -84,3 +82,5 @@ private:
     alignas(64) std::atomic<uint64_t> m_head{0};
     alignas(64) std::atomic<uint64_t> m_tail{0};
 };
+
+ZERODB_CORE_END

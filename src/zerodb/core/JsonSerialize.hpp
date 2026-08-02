@@ -1,10 +1,9 @@
-#pragma once
-
-#include "JsonNode.hpp"
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
 #include <cstdint>
+
+ZERODB_CORE_BEGIN
 
 struct Buf {
     char *data;
@@ -64,7 +63,7 @@ struct Buf {
 
     void append_num(int64_t v) {
         char tmp[32];
-        int n = snprintf(tmp, sizeof(tmp), "%ld", v);
+        int n = snprintf(tmp, sizeof(tmp), "%lld", v);
         append(tmp, (size_t)n);
     }
 
@@ -133,3 +132,5 @@ static char *serialize_fast(JsonNode *node, size_t *out_len) {
     serialize_node(b, node);
     return b.release(out_len);
 }
+
+ZERODB_CORE_END

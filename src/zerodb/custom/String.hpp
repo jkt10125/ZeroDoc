@@ -6,6 +6,9 @@
 #include <algorithm>
 #include <cstdint>
 
+namespace zerodb {
+namespace custom {
+
 template <typename Allocator = DefaultAllocator>
 class String
 {
@@ -218,3 +221,6 @@ public:
         return *this;
     }
 };
+
+} // namespace custom
+} // namespace zerodb

@@ -1,8 +1,8 @@
-# ZeroJSONDB — Design Document
+# ZeroDB — Design Document
 
 ## Overview
 
-ZeroJSONDB is an ultra-low-latency in-memory JSON document store for
+ZeroDB is an ultra-low-latency in-memory JSON document store for
 embedded/latency-sensitive environments.  It provides a Redis-style key–document
 interface with JSONPath-like nested property access — all in header-only C++17
 with zero external dependencies.
@@ -197,10 +197,11 @@ rte_ring:
 Background thread that drains the ring buffer and writes entries to a binary
 file, plus a static `recover()` function for crash recovery.
 
-Only the CLI tools (`zerodoc_cli_custom.cpp`, `zerodoc_cli_std.cpp`)
+Only the CLI tools (`zerodb_cli_custom.cpp`, `zerodb_cli_std.cpp`)
 instantiate a `WalWriter` when the user runs `WAL.START`. The server
-(`zerodb_server.cpp`) and all benchmarks use `DocumentStore` directly with
-**no WAL** — they are entirely in-memory.
+(`zerodb_server.cpp`) supports WAL via an optional second CLI argument
+(`zerodb_server <port> <wal_path>`); without it the server and all
+benchmarks use `DocumentStore` directly with **no WAL**.
 
 **Binary format** (`flush_all`):
 
@@ -312,12 +313,12 @@ g++ -std=c++17 -O2 -I. tests/test_comprehensive.cpp -o /tmp/test_custom && /tmp/
 g++ -std=c++17 -O2 -I. -DUSE_STD tests/test_comprehensive.cpp -o /tmp/test_std && /tmp/test_std
 
 # CLI (custom)
-g++ -std=c++17 -O2 -I. -Icustom src/zerodoc_cli_custom.cpp -o /tmp/zerodoc_cli_custom
-/tmp/zerodoc_cli_custom
+g++ -std=c++17 -O2 -I. -Icustom src/zerodb/cli/zerodb_cli_custom.cpp -o /tmp/zerodb_cli_custom
+/tmp/zerodb_cli_custom
 
 # CLI (std)
-g++ -std=c++17 -O2 -I. -Istd src/zerodoc_cli_std.cpp -lpthread -DUSE_STD -o /tmp/zerodoc_cli_std
-/tmp/zerodoc_cli_std
+g++ -std=c++17 -O2 -I. -Istd src/zerodb/cli/zerodb_cli_std.cpp -lpthread -DUSE_STD -o /tmp/zerodb_cli_std
+/tmp/zerodb_cli_std
 
 # Server (custom)
 g++ -std=c++17 -O2 -I. -Icustom src/zerodb_server.cpp -lpthread -o /tmp/zerodb_server

@@ -1,12 +1,10 @@
-#pragma once
-
-#include "WalRingBuffer.hpp"
-#include "DocumentStore.hpp"
-
 #include <thread>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+
+ZERODB_CORE_BEGIN
 
 class WalWriter
 {
@@ -85,9 +83,18 @@ public:
                 JsonNode *val = JsonParser<>::parse(value.c_str(), value.size());
                 if (!val) continue;
                 if (path.size() == 0)
+                {
                     store.set_doc(key.c_str(), val);
+                }
                 else
+                {
+                    if (!store.get_doc(key.c_str()))
+                    {
+                        JsonNode *empty = JsonParser<>::parse("{}", 2);
+                        store.set_doc(key.c_str(), empty);
+                    }
                     store.set(key.c_str(), path.c_str(), val);
+                }
             }
             else if (op == static_cast<uint8_t>(OpCode::DEL))
             {
@@ -152,3 +159,5 @@ private:
     String<> m_path;
     size_t m_file_size = 0;
 };
+
+ZERODB_CORE_END
