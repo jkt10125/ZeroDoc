@@ -7,23 +7,60 @@ embedded/latency-sensitive environments.  It provides a Redis-style key–docume
 interface with JSONPath-like nested property access — all in header-only C++17
 with zero external dependencies.
 
-Persistence (write-ahead log) is available as an **opt-in** feature in the CLI
-tools but is **not active** in the library or server by default.
+Persistence (write-ahead log) is **opt-in**: the CLI starts it with `WAL.START`,
+and the server enables it via a second CLI argument (`zerodb_server <port>
+<wal_path>`). The library itself is always in-memory.
 
 ---
 
 ## Twin-Variant Architecture
 
-Every component exists in **two side-by-side variants**:
+All core logic lives in **one shared copy** under `src/zerodb/core/` and is
+instantiated in **two side-by-side variants** via namespaces:
 
-| Variant  | Directory | Backing types        |
-|----------|-----------|----------------------|
-| Custom   | `custom/` | `String<>` (SSO), `Vector<>` (power-of-2 growth) |
-| Standard | `std/`    | `std::string`, `std::vector`                     |
+| Variant  | Namespace        | Container headers                                          |
+|----------|------------------|------------------------------------------------------------|
+| Custom   | `zerodb::custom` | `src/zerodb/custom/` — SSO `String<>`, power-of-2 `Vector<>`, arena `Allocator` |
+| Standard | `zerodb::stl`    | `src/zerodb/stl/`    — `std::string`, `std::vector`        |
 
-Both variants expose **identical interfaces**. The parser, document store, WAL
-ring buffer, and WAL writer algorithms are byte-for-byte the same — they differ
-only in which `String`/`Vector` template (and allocator) instantiates them.
+The core headers (`JsonFwd`, `JsonNode`, `JsonParser`, `JsonSerialize`,
+`DocumentStore`, `WalRingBuffer`, `WalWriter`) are namespace-agnostic and carry
+**no include guards**. Each variant's umbrella header (`all.hpp`) defines
+`ZERODB_CORE_BEGIN` / `ZERODB_CORE_END` to open the variant namespace around the
+core files:
+
+```cpp
+// src/zerodb/stl/all.hpp  (abridged)
+#include "Default.hpp"          // containers first (inside namespace zerodb::stl)
+#include "String.hpp"
+#include "Vector.hpp"
+#define ZERODB_CORE_BEGIN namespace zerodb { namespace stl {
+#define ZERODB_CORE_END   } }
+#include "../core/JsonFwd.hpp"  // ...then the shared core, wrapped in the namespace
+#include "../core/JsonNode.hpp"
+// ... DocumentStore.hpp, WalRingBuffer.hpp, WalWriter.hpp ...
+#undef ZERODB_CORE_BEGIN
+#undef ZERODB_CORE_END
+```
+
+The macros are defined in `all.hpp` — **outside** the core headers — so each core
+header's standard-library includes stay at global scope (including
+`<variant>`/`<cstdint>` inside a user namespace would open a nested
+`zerodb::stl::std` and break libc++).
+
+Consequences:
+
+- Both variants expose **identical interfaces** — the parser, store, and WAL
+  algorithms are literally the same source, instantiated once per variant.
+- Both variants can **coexist in one translation unit**:
+  `zerodb::custom::DocumentStore<>` and `zerodb::stl::DocumentStore<>` side by
+  side.
+- Switching variants is a one-line include change:
+
+```cpp
+#include "zerodb/custom/all.hpp"   using namespace zerodb::custom;  // low-allocation
+#include "zerodb/stl/all.hpp"      using namespace zerodb::stl;     // STL-backed
+```
 
 This lets you:
 - Use the **custom** variant when you need deterministic allocation, SSO
@@ -31,15 +68,14 @@ This lets you:
 - Use the **std** variant when you want battle-tested containers and the
   standard allocator.
 
-Switching between them is a `#include` path change.
-
 ---
 
 ## Layer Stack
 
 ```
 ┌─────────────────────────────────────────────┐
-│        CLI / Server / Benchmark              │  Consumers (choose variant via -I)
+│        CLI / Server / Benchmark              │  Consumers (choose variant via
+│                                              │  -I src + -DUSE_STD)
 ├─────────────────────────────────────────────┤
 │         DocumentStore                        │  Key→doc index (Vector<Entry>),
 │                                              │  dot-path CRUD, single-threaded
@@ -48,21 +84,23 @@ Switching between them is a `#include` path change.
 ├────────────────────────────┴────────────────┤
 │   String / Vector / Allocator               │  Container layer (custom or std)
 ├─────────────────────────────────────────────┤
-│  ┌─ WalWriter ──┐  (opt-in, CLI only)       │
+│  ┌─ WalWriter ──┐  (opt-in)                 │
 │  │  Background   │  Lock-free SPSC ring     │
 │  │  flush thread │  buffer + binary log     │
 │  └───────────────┘                           │
 └─────────────────────────────────────────────┘
 ```
 
-> WAL is instantiated only when the CLI runs `WAL.START`. The server and
-> benchmarks never create a `WalWriter` — they are purely in-memory.
+> Core + container layers live in `src/zerodb/{core,custom,stl}/`. The WAL is
+> instantiated only when explicitly enabled: `WAL.START` in the CLI, or a
+> `wal_path` argument to the server. Without that, the server and benchmarks are
+> purely in-memory.
 
 ---
 
 ## Component Details
 
-### 1. Containers (`custom/String.hpp`, `custom/Vector.hpp`)
+### 1. Containers (`src/zerodb/custom/String.hpp`, `src/zerodb/custom/Vector.hpp`)
 
 **`String<Allocator>`** — SSO-optimised string.
 
@@ -80,7 +118,7 @@ Switching between them is a `#include` path change.
   placement-new + move semantics.
 - `steal()` transfers ownership without copying (used for move semantics).
 
-### 2. Allocator (`custom/Allocator.hpp`)
+### 2. Allocator (`src/zerodb/custom/Allocator.hpp`)
 
 A **thread-local arena** with boundary-tag coalescing:
 
@@ -93,7 +131,7 @@ A **thread-local arena** with boundary-tag coalescing:
 - The global `DefaultAllocator` (in `Default.hpp`) simply wraps
   `::operator new`/`::operator delete`.
 
-### 3. JSON Type System (`custom/JsonNode.hpp`)
+### 3. JSON Type System (`src/zerodb/core/JsonNode.hpp`)
 
 ```cpp
 struct alignas(64) JsonNode {
@@ -109,7 +147,7 @@ struct alignas(64) JsonNode {
   from sharing a line during sequential path traversal.
 - `JsonProperty` holds a `String<> key` + `JsonNode *value` pointer.
 
-### 4. JSON Parser (`custom/JsonParser.hpp`)
+### 4. JSON Parser (`src/zerodb/core/JsonParser.hpp`)
 
 Single-pass recursive-descent parser with no dynamic allocation beyond the AST:
 
@@ -123,7 +161,7 @@ Single-pass recursive-descent parser with no dynamic allocation beyond the AST:
 - **Allocation**: Each node is allocated via `Alloc::allocate<JsonNode>(1)` and
   placement-new, so the allocator strategy is parameterisable.
 
-### 5. Document Store (`custom/DocumentStore.hpp`)
+### 5. Document Store (`src/zerodb/core/DocumentStore.hpp`)
 
 ```
 struct Entry { String<> key; JsonNode *root; };
@@ -163,7 +201,7 @@ guards**. Concurrent `set`/`get`/`del` from multiple threads on the same store
 is a data race. Multi-threaded stress tests work because each thread uses its
 **own** `DocumentStore` instance.
 
-### 6. WAL Ring Buffer (`custom/WalRingBuffer.hpp`) — Opt-in, not active by default
+### 6. WAL Ring Buffer (`src/zerodb/core/WalRingBuffer.hpp`)
 
 Lock-free single-producer single-consumer ring buffer, inspired by DPDK's
 rte_ring:
@@ -192,7 +230,7 @@ rte_ring:
   always succeed (the consumer starts at head=0, producer at tail=0, and slot
   `i` expects seq `i`).
 
-### 7. WAL Writer (`custom/WalWriter.hpp`) — Opt-in, CLI only
+### 7. WAL Writer (`src/zerodb/core/WalWriter.hpp`) — Opt-in
 
 Background thread that drains the ring buffer and writes entries to a binary
 file, plus a static `recover()` function for crash recovery.
@@ -218,8 +256,10 @@ benchmarks use `DocumentStore` directly with **no WAL**.
 **Recovery** (`recover`):
 1. Open file, read magic + version.
 2. Loop: read `op` byte, lengths, string data.
-3. If `op == SET`: parse the value JSON and call `store.set()` or
-   `store.set_doc()` (depending on whether path is empty).
+3. If `op == SET`: parse the value JSON and call `store.set()` (nested path)
+   or `store.set_doc()` (empty path). For a nested path on a key that has no
+   root document yet, an empty `{}` root is auto-created first — mirroring the
+   server's `JSON.SET` auto-create behaviour, so replay is faithful.
 4. If `op == DEL`: call `store.del()`.
 5. On any read failure (truncated/corrupt), stop replay — partial recovery is
    accepted.
@@ -231,13 +271,13 @@ benchmarks use `DocumentStore` directly with **no WAL**.
 | Decision | Rationale |
 |----------|-----------|
 | Header-only | Zero build configuration; drop into any C++17 project. |
-| Two variants | Compare custom and STL backends without changing algorithms. |
+| One core, two namespaces | Single shared `src/zerodb/core/` source wrapped into `zerodb::custom` / `zerodb::stl` by `all.hpp` — algorithms stay identical, containers swap. |
 | Linear doc index (`Vector<Entry>`) | Simplicity; documents are ≤100 in typical embedded use. |
 | Linear object properties (`Vector<JsonProperty>`) | Faster than hash table for small objects (no hashing cost). |
 | Recursive-descent parser | O(n) time, no lookahead buffer, simple to prove correct. |
 | `int64_t` + `double` for numbers | Preserves integer precision; avoids `float` surprises. |
 | Lock-free ring buffer (WAL) | No mutex contention between application and WAL threads. |
-| WAL opt-in | Server and library users don't pay for persistence they don't need. |
+| WAL opt-in | Library, server, and benchmarks don't pay for persistence they don't need. |
 | No thread safety in `DocumentStore` | Simplicity; callers provide their own serialization if needed. |
 | `get()` returns `std::string` | Caller gets an owned copy; no lifetime management of internal tree. |
 | `TCP_NODELAY` on all server sockets | Prevents Nagle+DelayedACK deadlock on tiny `"1\n"` responses. |
@@ -248,7 +288,7 @@ benchmarks use `DocumentStore` directly with **no WAL**.
 
 ## Server Architecture
 
-`zerodb_server.cpp` is a **single-threaded** TCP server:
+`src/zerodb/server/zerodb_server.cpp` is a **single-threaded** TCP server:
 
 ```
 loop:
@@ -272,7 +312,7 @@ permanently — the server won't send because Nagle waits for an ACK, and the
 client won't ACK because delayed ACK waits for a response.
 
 **Fix**: `setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one))` on:
-- Every accepted server socket (`src/zerodb_server.cpp:197-198`)
+- Every accepted server socket (`src/zerodb/server/zerodb_server.cpp:197-198`)
 - Every benchmark client socket (`tests/benchmark.cpp:315-316`)
 
 ### Main-Connection Deadlock
@@ -286,47 +326,59 @@ spawning worker threads.
 
 ---
 
-## Performance Characteristics (P50, single run)
+## Performance Characteristics (P50, latest run)
 
-| Backend | Read | Write | Stress (5×20k) |
-|---------|------|-------|-----------------|
-| ZDB Library (custom) | 40-330 ns | 30-60 ns | 3.87 ms wall |
-| ZDB Library (std) | 31-351 ns | 30-70 ns | 4.37 ms wall |
-| ZDB Server (custom) | 6.9-8.3 µs | 4.4-4.6 µs | 1574 ms wall |
-| SQLite JSON1 | 8.3-9.2 µs | N/A | 467 ms wall |
-| RedisJSON | 18.0-22.2 µs | 17.7-20.8 µs | N/A |
-| Dragonfly | 48.2-59.9 µs | 46.6-48.2 µs | N/A |
+| Backend | Read (shallow) | Write (shallow) | Stress (5×20k) |
+|---------|----------------|-----------------|----------------|
+| ZDB Library (custom) | 13 ns | 18 ns | 11.4 ms wall |
+| ZDB Library (std) | 15.6 ns | 18 ns | 11.6 ms wall |
+| ZDB Server (custom) | 3.0 µs | 1.75 µs | 1284 ms wall |
+| RedisJSON | 17.4 µs | 15.0 µs | 503 ms wall |
+| SQLite JSON1 | 8.3-9.2 µs (initial run, not re-run) | N/A | 467 ms wall (initial run) |
+| Dragonfly | 48.2-59.9 µs (initial run, not re-run) | 46.6-48.2 µs | N/A |
 
+- Measured on macOS arm64 with `-O2` via `tests/run_all_bench.sh` (single run;
+  machine noise applies). Deep-path reads are ~300 ns (lib) / ~2.7 µs (server).
 - Reads are slower than writes because `get()` serializes via `serialize_fast()`.
-- The server adds ~150x overhead over the library (TCP + serialize over wire).
-- All backends tested **without persistence** (pure in-memory).
+- The server adds ~230x overhead over the library (TCP + serialize over wire).
+- SQLite and Dragonfly are no longer part of the active suite (SQLite needs an
+  external amalgamation; Dragonfly was removed from `tests/bench_redis.cpp`).
+- ZDB Server and RedisJSON numbers include network RTT; library numbers do not.
 
 ---
 
 ## Build & Run
 
+Everything builds from the repo root with `-I src`. A Makefile scripts all
+targets (outputs to `/tmp`; override with `BIN=`):
+
 ```bash
-# Unit tests (custom)
-g++ -std=c++17 -O2 -I. tests/test_comprehensive.cpp -o /tmp/test_custom && /tmp/test_custom
+make all            # bench_custom, bench_std, bench_zerodb_server, zerodb_server(+_std), CLI(+_std)
+make test           # test_comprehensive(+_std), test_server
+make bench_redis    # needs hiredis in /tmp/redis-7.2.0/deps/hiredis
+make clean
+```
 
-# Unit tests (std)
-g++ -std=c++17 -O2 -I. -DUSE_STD tests/test_comprehensive.cpp -o /tmp/test_std && /tmp/test_std
+Or compile directly:
 
-# CLI (custom)
-g++ -std=c++17 -O2 -I. -Icustom src/zerodb/cli/zerodb_cli_custom.cpp -o /tmp/zerodb_cli_custom
-/tmp/zerodb_cli_custom
+```bash
+# Unit tests (custom / std)
+g++ -std=c++17 -O2 -I src tests/test_comprehensive.cpp -o /tmp/test_custom -lpthread && /tmp/test_custom
+g++ -std=c++17 -O2 -I src -DUSE_STD tests/test_comprehensive.cpp -o /tmp/test_std -lpthread && /tmp/test_std
 
-# CLI (std)
-g++ -std=c++17 -O2 -I. -Istd src/zerodb/cli/zerodb_cli_std.cpp -lpthread -DUSE_STD -o /tmp/zerodb_cli_std
-/tmp/zerodb_cli_std
-
-# Server (custom)
-g++ -std=c++17 -O2 -I. -Icustom src/zerodb_server.cpp -lpthread -o /tmp/zerodb_server
+# Server (custom / std), with optional WAL path
+g++ -std=c++17 -O2 -I src src/zerodb/server/zerodb_server.cpp -o /tmp/zerodb_server -lpthread
 /tmp/zerodb_server 6380
+/tmp/zerodb_server 6380 /tmp/zerodb.wal     # enable WAL persistence
 
-# Server (std)
-g++ -std=c++17 -O2 -I. -Istd src/zerodb_server.cpp -lpthread -DUSE_STD -o /tmp/zerodb_server_std
+g++ -std=c++17 -O2 -I src -DUSE_STD src/zerodb/server/zerodb_server.cpp -o /tmp/zerodb_server_std -lpthread
 /tmp/zerodb_server_std 6382
+
+# CLI (custom / std)
+g++ -std=c++17 -O2 -I src src/zerodb/cli/zerodb_cli_custom.cpp -o /tmp/zerodb_cli_custom
+/tmp/zerodb_cli_custom
+g++ -std=c++17 -O2 -I src src/zerodb/cli/zerodb_cli_std.cpp -lpthread -o /tmp/zerodb_cli_std
+/tmp/zerodb_cli_std
 ```
 
 ### CLI Commands & Usage

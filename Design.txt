@@ -5,11 +5,14 @@
 ===============================================================================
 
 Key updates reflected in design.md:
+  - Single shared core (src/zerodb/core/) wrapped into zerodb::custom / zerodb::stl
+    namespaces by each variant's all.hpp umbrella header
   - DocumentStore uses Vector<Entry> (linear scan), NOT a hash map
   - DocumentStore has zero thread safety (no locks, no atomics)
-  - WAL is opt-in (CLI or server <port> <wal_path>), NOT active by default
+  - WAL is opt-in (CLI WAL.START or server <port> <wal_path>), NOT active by default
   - Server is single-threaded; all clients serialized through one accept loop
   - Nagle's Algorithm + Delayed ACK deadlock fix (TCP_NODELAY)
   - Main-connection deadlock fix (QUIT before stress test)
-  - Performance table comparing all 6 backends (custom/std lib, server, SQLite,
-    RedisJSON, Dragonfly)
+  - Performance table: custom/std lib, server, RedisJSON (active suite); SQLite and
+    Dragonfly figures are from the initial run and no longer re-run
+  - Build via Makefile or -I src; see design.md for current commands
