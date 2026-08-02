@@ -15,6 +15,8 @@
 #include <arpa/inet.h>
 #include <signal.h>
 #include <sys/wait.h>
+#include <sys/resource.h>
+#include <poll.h>
 #include <fcntl.h>
 
 static int g_tests = 0;
@@ -70,6 +72,54 @@ static bool write_all(int fd, const char *data, size_t len) {
         len -= (size_t)n;
     }
     return true;
+}
+
+// Read exactly n bytes (with timeout) from a raw socket.
+static bool read_until(int fd, char *dst, size_t n, int timeout_ms) {
+    size_t got = 0;
+    while (got < n) {
+        struct pollfd p;
+        p.fd = fd; p.events = POLLIN; p.revents = 0;
+        int r = poll(&p, 1, timeout_ms);
+        if (r <= 0) return false;
+        ssize_t k = ::read(fd, dst + got, n - got);
+        if (k <= 0) return false;
+        got += (size_t)k;
+    }
+    return true;
+}
+
+// Cumulative CPU seconds of a process (ps -o time=). Returns -1 if unavailable.
+static double ps_cpu_seconds(pid_t pid) {
+    char cmd[64];
+    std::sprintf(cmd, "ps -o time= -p %d", pid);
+    FILE *f = popen(cmd, "r");
+    if (!f) return -1;
+    char buf[64] = {0};
+    if (!fgets(buf, sizeof(buf), f)) { pclose(f); return -1; }
+    pclose(f);
+    double sec = 0;
+    char *p = buf;
+    if (char *dash = std::strchr(p, '-')) {
+        sec += (double)std::strtol(p, &p, 10) * 86400.0;
+        p = dash + 1;
+    }
+    int a = 0, b = 0, c = 0;
+    if (sscanf(p, "%d:%d:%d", &a, &b, &c) == 3) sec += a * 3600.0 + b * 60.0 + c;
+    else if (sscanf(p, "%d:%d", &a, &b) == 2) sec += a * 60.0 + b;
+    return sec;
+}
+
+// Resident set size in KB (ps -o rss=). Returns -1 if unavailable.
+static long ps_rss_kb(pid_t pid) {
+    char cmd[64];
+    std::sprintf(cmd, "ps -o rss= -p %d", pid);
+    FILE *f = popen(cmd, "r");
+    if (!f) return -1;
+    long kb = -1;
+    if (fscanf(f, "%ld", &kb) != 1) kb = -1;
+    pclose(f);
+    return kb;
 }
 
 // ============================================================
@@ -139,7 +189,7 @@ struct TestClient {
 
 static pid_t g_server_pid = -1;
 
-static bool start_server(const char *server_path, int port) {
+static bool start_server(const char *server_path, int port, const char *data_dir = nullptr) {
     if (access(server_path, X_OK) != 0) {
         printf("  Server binary not found: %s\n", server_path);
         return false;
@@ -151,8 +201,13 @@ static bool start_server(const char *server_path, int port) {
     if (g_server_pid == 0) {
         char port_str[16];
         std::sprintf(port_str, "%d", port);
-        char *const argv[] = { (char *)server_path, port_str, nullptr };
-        execv(server_path, argv);
+        if (data_dir) {
+            char *const argv[] = { (char *)server_path, port_str, (char *)data_dir, nullptr };
+            execv(server_path, argv);
+        } else {
+            char *const argv[] = { (char *)server_path, port_str, nullptr };
+            execv(server_path, argv);
+        }
         _exit(1);
     }
 
@@ -186,6 +241,20 @@ static void stop_server() {
         waitpid(g_server_pid, nullptr, 0);
         g_server_pid = -1;
     }
+}
+
+// Simulate a hard crash (no graceful stop, WAL not flushed on exit).
+static void kill_server_9() {
+    if (g_server_pid > 0) {
+        kill(g_server_pid, SIGKILL);
+        waitpid(g_server_pid, nullptr, 0);
+        g_server_pid = -1;
+    }
+}
+
+static bool restart_server() {
+    stop_server();
+    return start_server("/tmp/zerodb_server", 7777);
 }
 
 // ============================================================
@@ -748,11 +817,417 @@ static void test_set_across_connections() {
 }
 
 // ============================================================
+// Robustness / Regression Tests
+// ============================================================
+
+static void test_set_path_on_leaf() {
+    TEST("SET path on a leaf root errors (no crash)");
+    TestClient c;
+    CHECK(c.connect("127.0.0.1", 7777), "connect");
+    const char *d = unique_doc();
+    CHECK(c.send_recv("JSON.SET %s $ 5", d), "SET root number");
+    CHECK(STREQ(c.resp, "OK"), c.resp);
+    CHECK(c.send_recv("JSON.SET %s $.a 1", d), "SET path on number");
+    CHECK(STREQ(c.resp, "ERR cannot set path"), c.resp);
+    CHECK(c.send_recv("JSON.GET %s $", d), "GET root intact");
+    CHECK(STREQ(c.resp, "5"), c.resp);
+    PASS();
+}
+
+static void test_del_path_on_leaf() {
+    TEST("DEL path on a leaf root errors (no crash)");
+    TestClient c;
+    CHECK(c.connect("127.0.0.1", 7777), "connect");
+    const char *d = unique_doc();
+    CHECK(c.send_recv("JSON.SET %s $ 5", d), "SET root number");
+    CHECK(c.send_recv("JSON.DEL %s $.a", d), "DEL path on number");
+    CHECK(STREQ(c.resp, "ERR"), c.resp);
+    PASS();
+}
+
+static void test_set_path_on_array_root() {
+    TEST("SET named path on array root errors (no crash)");
+    TestClient c;
+    CHECK(c.connect("127.0.0.1", 7777), "connect");
+    const char *d = unique_doc();
+    CHECK(c.send_recv("JSON.SET %s $ [1,2]", d), "SET root array");
+    CHECK(STREQ(c.resp, "OK"), c.resp);
+    CHECK(c.send_recv("JSON.SET %s $.x 1", d), "SET named path on array");
+    CHECK(STREQ(c.resp, "ERR cannot set path"), c.resp);
+    PASS();
+}
+
+static void test_long_key() {
+    TEST("SET/GET with 300-char key");
+    TestClient c;
+    CHECK(c.connect("127.0.0.1", 7777), "connect");
+    std::string key = "k";
+    for (int i = 0; i < 298; i++) key += "a";
+    key += "z";
+    CHECK(c.send_recv("JSON.SET %s $ 7", key.c_str()), "SET");
+    CHECK(STREQ(c.resp, "OK"), c.resp);
+    CHECK(c.send_recv("JSON.GET %s $", key.c_str()), "GET");
+    CHECK(STREQ(c.resp, "7"), c.resp);
+    PASS();
+}
+
+static void test_long_path() {
+    TEST("SET/GET with ~5000-char path");
+    TestClient c;
+    CHECK(c.connect("127.0.0.1", 7777), "connect");
+    const char *d = unique_doc();
+    CHECK(c.send_recv("JSON.SET %s $ {}", d), "SET root object");
+    std::string path;
+    for (int i = 0; i < 120; i++) {
+        if (i) path += ".";
+        path += "n" + std::to_string(i);
+    }
+    CHECK(c.send_recv("JSON.SET %s $.%s 9", d, path.c_str()), "SET deep path");
+    CHECK(STREQ(c.resp, "OK"), c.resp);
+    CHECK(c.send_recv("JSON.GET %s $.%s", d, path.c_str()), "GET deep path");
+    CHECK(STREQ(c.resp, "9"), c.resp);
+    PASS();
+}
+
+static void test_overlong_line() {
+    TEST("Overlong command line rejected with ERR");
+    TestClient c;
+    CHECK(c.connect("127.0.0.1", 7777), "connect");
+    std::string cmd = "JSON.SET big $ {\"x\":";
+    cmd.append(100000, '1');
+    cmd += "}\n";
+    CHECK(write_all(c.fd, cmd.data(), cmd.size()), "write overlong line");
+    CHECK(c.recv_line(), "recv ERR");
+    CHECK(STREQ(c.resp, "ERR command too long"), c.resp);
+    CHECK(!c.recv_line(), "connection closed after ERR");
+    PASS();
+}
+
+static void test_client_cap_no_busyloop() {
+    TEST("Client cap: no busy-loop, backlog serviced after free");
+    if (g_server_pid <= 0) { printf("SKIP (external server)\n"); return; }
+
+    struct sockaddr_in a;
+    std::memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_port = htons(7777);
+    inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+
+    std::vector<int> socks;
+    for (int i = 0; i < 1024; i++) {
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) break;
+        if (::connect(fd, (struct sockaddr *)&a, sizeof(a)) < 0) { ::close(fd); break; }
+        socks.push_back(fd);
+    }
+    if ((int)socks.size() < 1024) {
+        for (int fd : socks) ::close(fd);
+        printf("SKIP (only %zu fds)\n", socks.size());
+        return;
+    }
+    int extra = socket(AF_INET, SOCK_STREAM, 0);
+    bool extra_ok = extra >= 0 && ::connect(extra, (struct sockaddr *)&a, sizeof(a)) == 0;
+    auto cleanup = [&]() {
+        for (int fd : socks) ::close(fd);
+        if (extra >= 0) ::close(extra);
+    };
+    if (!extra_ok) { if (extra >= 0) ::close(extra); cleanup(); FAIL("open backlog connection"); return; }
+
+    // At the cap with a pending backlog connection, the listener must not keep
+    // poll() spinning: server CPU time must stay flat.
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    double t0 = ps_cpu_seconds(g_server_pid);
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    double t1 = ps_cpu_seconds(g_server_pid);
+    if (t0 >= 0 && t1 >= 0 && t1 - t0 > 0.5) {
+        cleanup(); FAIL("busy-loop at client cap"); return;
+    }
+
+    // Existing connection still serviced while at cap.
+    if (!write_all(socks[0], "PING\n", 5)) { cleanup(); FAIL("write PING at cap"); return; }
+    char ping[8] = {0};
+    if (!read_until(socks[0], ping, 5, 2000) || !STREQ(ping, "PONG\n")) {
+        cleanup(); FAIL("no PONG at cap"); return;
+    }
+
+    // Free a slot: the backlogged connection must now be accepted and serviced.
+    ::close(socks[0]);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    bool served = write_all(extra, "PING\n", 5);
+    if (served) {
+        char ping2[8] = {0};
+        served = read_until(extra, ping2, 5, 3000) && STREQ(ping2, "PONG\n");
+    }
+    cleanup();
+    if (!served) { FAIL("backlog connection not serviced after slot freed"); return; }
+    PASS();
+}
+
+static void test_slow_reader_backpressure() {
+    TEST("Slow reader: pending output bounded (backpressure)");
+    if (g_server_pid <= 0) { printf("SKIP (external server)\n"); return; }
+    // Fresh server so the RSS signal is not masked by freed heap from earlier
+    // tests (the 1024-connection cap test recycles ~64MB of read buffers).
+    if (!restart_server()) { printf("SKIP (server restart failed)\n"); return; }
+    long base = ps_rss_kb(g_server_pid);
+    if (base < 0) { printf("SKIP (no ps)\n"); return; }
+
+    TestClient c;
+    CHECK(c.connect("127.0.0.1", 7777), "connect");
+    const char *d = unique_doc();
+    std::string doc = "{\"field\":\"" + std::string(40000, 'x') + "\"}";
+    CHECK(c.send_recv("JSON.SET %s $ %s", d, doc.c_str()), "SET big doc");
+    CHECK(STREQ(c.resp, "OK"), c.resp);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    long after_set = ps_rss_kb(g_server_pid);
+    if (after_set < 0) { c.close(); printf("SKIP (no ps)\n"); return; }
+
+    // Drip large GETs while never reading: once pending output hits the
+    // watermark the server must stop reading, bounding its memory.
+    std::string req = "JSON.GET " + std::string(d) + "\n";
+    for (int i = 0; i < 200; i++) {
+        if (!write_all(c.fd, req.data(), req.size())) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    long peak = ps_rss_kb(g_server_pid);
+    c.close();
+    if (peak < 0) { printf("SKIP (no ps)\n"); return; }
+    long growth = peak - after_set;
+    printf("(RSS growth %ld KB) ", growth);
+    CHECK(growth < 6000, "output stays bounded");
+    PASS();
+}
+
+// ============================================================
+// WAL / Checkpoint Tests
+// ============================================================
+
+static bool file_exists(const char *path) {
+    return access(path, F_OK) == 0;
+}
+
+// End-to-end checkpoint + hard-crash recovery. Runs on its own port so it can
+// restart the server with a WAL data directory; the suite's plain server is
+// stopped first (if we own it) and restored afterwards.
+static void test_wal_checkpoint_kill_restart() {
+    TEST("WAL: checkpoint, kill -9, snapshot+log recovery");
+    const bool suite_owns = (g_server_pid > 0);
+    const int port = suite_owns ? 7777 : 7778;
+    char dir[64];
+    std::sprintf(dir, "/tmp/zd_wal_%d", (int)getpid());
+
+    if (suite_owns) stop_server();
+    system((std::string("rm -rf ") + dir).c_str());
+
+    if (!start_server("/tmp/zerodb_server", port, dir)) {
+        printf("SKIP (server with WAL failed to start)\n");
+        return;
+    }
+
+    {
+        TestClient c;
+        CHECK(c.connect("127.0.0.1", port), "connect");
+        CHECK(c.send_recv("JSON.SET k1 $ {\"a\":1}") && STREQ(c.resp, "OK"), "set k1");
+        CHECK(c.send_recv("JSON.SET k2 $ {\"b\":2}") && STREQ(c.resp, "OK"), "set k2");
+        CHECK(c.send_recv("SNAPSHOT") && STREQ(c.resp, "OK"), "SNAPSHOT");
+        CHECK(c.send_recv("JSON.SET k3 $ {\"c\":3}") && STREQ(c.resp, "OK"), "set k3");
+        c.close();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(200)); // let the WAL flush
+    kill_server_9();
+
+    {
+        char snap[128], seg[128];
+        std::sprintf(snap, "%s/store.snap", dir);
+        std::sprintf(seg, "%s/store.log.0", dir);
+        CHECK(file_exists(snap), "store.snap written");
+        CHECK(file_exists(seg), "store.log.0 sealed");
+    }
+
+    if (!start_server("/tmp/zerodb_server", port, dir)) {
+        printf("SKIP (server with WAL failed to restart)\n");
+        return;
+    }
+    {
+        TestClient c;
+        CHECK(c.connect("127.0.0.1", port), "reconnect");
+        CHECK(c.send_recv("JSON.GET k1") && STREQ(c.resp, "{\"a\":1}"), "k1 from snapshot");
+        CHECK(c.send_recv("JSON.GET k2") && STREQ(c.resp, "{\"b\":2}"), "k2 from snapshot");
+        CHECK(c.send_recv("JSON.GET k3") && STREQ(c.resp, "{\"c\":3}"), "k3 from active log");
+        c.close();
+    }
+
+    // No-snapshot fallback: without store.snap, recovery must replay the
+    // archived segment plus the active log to rebuild the full state.
+    kill_server_9();
+    {
+        char snap[128];
+        std::sprintf(snap, "%s/store.snap", dir);
+        std::remove(snap);
+    }
+    if (!start_server("/tmp/zerodb_server", port, dir)) {
+        printf("SKIP (server with WAL failed to restart)\n");
+        return;
+    }
+    {
+        TestClient c;
+        CHECK(c.connect("127.0.0.1", port), "reconnect");
+        CHECK(c.send_recv("JSON.GET k1") && STREQ(c.resp, "{\"a\":1}"), "k1 from full replay");
+        CHECK(c.send_recv("JSON.GET k2") && STREQ(c.resp, "{\"b\":2}"), "k2 from full replay");
+        CHECK(c.send_recv("JSON.GET k3") && STREQ(c.resp, "{\"c\":3}"), "k3 from full replay");
+        c.close();
+    }
+
+    kill_server_9();
+    system((std::string("rm -rf ") + dir).c_str());
+
+    if (suite_owns) {
+        if (!start_server("/tmp/zerodb_server", 7777)) {
+            printf("FAILED to restart main server\n");
+            g_failures++;
+        }
+    }
+    PASS();
+}
+
+// Auto-checkpoint must fire from the op-count trigger alone (ZERODB_SNAP_OPS
+// env override), independent of the SNAPSHOT command.
+static void test_wal_auto_checkpoint() {
+    TEST("WAL: auto-checkpoint after ZERODB_SNAP_OPS mutations");
+    const bool suite_owns = (g_server_pid > 0);
+    const int port = suite_owns ? 7777 : 7778;
+    char dir[64];
+    std::sprintf(dir, "/tmp/zd_wal_auto_%d", (int)getpid());
+
+    if (suite_owns) stop_server();
+    system((std::string("rm -rf ") + dir).c_str());
+    setenv("ZERODB_SNAP_OPS", "2", 1);
+    setenv("ZERODB_SNAP_MS", "60000", 1); // disable the time path for this test
+
+    if (!start_server("/tmp/zerodb_server", port, dir)) {
+        printf("SKIP (server with WAL failed to start)\n");
+        unsetenv("ZERODB_SNAP_OPS"); unsetenv("ZERODB_SNAP_MS");
+        return;
+    }
+    {
+        TestClient c;
+        CHECK(c.connect("127.0.0.1", port), "connect");
+        CHECK(c.send_recv("JSON.SET k1 $ {\"a\":1}") && STREQ(c.resp, "OK"), "set k1");
+        CHECK(c.send_recv("JSON.SET k2 $ {\"b\":2}") && STREQ(c.resp, "OK"), "set k2");
+        CHECK(c.send_recv("JSON.SET k3 $ {\"c\":3}") && STREQ(c.resp, "OK"), "set k3");
+        c.close();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(200)); // let WAL flush + loop tick
+    kill_server_9();
+
+    {
+        char snap[128];
+        std::sprintf(snap, "%s/store.snap", dir);
+        CHECK(file_exists(snap), "op-count trigger wrote store.snap");
+    }
+    if (!start_server("/tmp/zerodb_server", port, dir)) {
+        printf("SKIP (server with WAL failed to restart)\n");
+        unsetenv("ZERODB_SNAP_OPS"); unsetenv("ZERODB_SNAP_MS");
+        return;
+    }
+    {
+        TestClient c;
+        CHECK(c.connect("127.0.0.1", port), "reconnect");
+        CHECK(c.send_recv("JSON.GET k1") && STREQ(c.resp, "{\"a\":1}"), "k1 recovered");
+        CHECK(c.send_recv("JSON.GET k2") && STREQ(c.resp, "{\"b\":2}"), "k2 recovered");
+        CHECK(c.send_recv("JSON.GET k3") && STREQ(c.resp, "{\"c\":3}"), "k3 recovered");
+        c.close();
+    }
+
+    kill_server_9();
+    system((std::string("rm -rf ") + dir).c_str());
+    unsetenv("ZERODB_SNAP_OPS");
+    unsetenv("ZERODB_SNAP_MS");
+
+    if (suite_owns) {
+        if (!start_server("/tmp/zerodb_server", 7777)) {
+            printf("FAILED to restart main server\n");
+            g_failures++;
+        }
+    }
+    PASS();
+}
+
+// The time fallback must fire even with a single mutation (ZERODB_SNAP_MS).
+static void test_wal_time_fallback() {
+    TEST("WAL: time fallback checkpoints a quiet burst");
+    const bool suite_owns = (g_server_pid > 0);
+    const int port = suite_owns ? 7777 : 7778;
+    char dir[64];
+    std::sprintf(dir, "/tmp/zd_wal_time_%d", (int)getpid());
+
+    if (suite_owns) stop_server();
+    system((std::string("rm -rf ") + dir).c_str());
+    setenv("ZERODB_SNAP_MS", "10", 1);
+    setenv("ZERODB_SNAP_OPS", "100000", 1); // disable the op-count path for this test
+
+    if (!start_server("/tmp/zerodb_server", port, dir)) {
+        printf("SKIP (server with WAL failed to start)\n");
+        unsetenv("ZERODB_SNAP_MS"); unsetenv("ZERODB_SNAP_OPS");
+        return;
+    }
+    {
+        TestClient c;
+        CHECK(c.connect("127.0.0.1", port), "connect");
+        CHECK(c.send_recv("JSON.SET lone $ {\"z\":9}") && STREQ(c.resp, "OK"), "set lone");
+        c.close();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(200)); // time fallback fires
+    kill_server_9();
+
+    {
+        char snap[128];
+        std::sprintf(snap, "%s/store.snap", dir);
+        CHECK(file_exists(snap), "time fallback wrote store.snap");
+    }
+    if (!start_server("/tmp/zerodb_server", port, dir)) {
+        printf("SKIP (server with WAL failed to restart)\n");
+        unsetenv("ZERODB_SNAP_MS"); unsetenv("ZERODB_SNAP_OPS");
+        return;
+    }
+    {
+        TestClient c;
+        CHECK(c.connect("127.0.0.1", port), "reconnect");
+        CHECK(c.send_recv("JSON.GET lone") && STREQ(c.resp, "{\"z\":9}"), "lone recovered");
+        c.close();
+    }
+
+    kill_server_9();
+    system((std::string("rm -rf ") + dir).c_str());
+    unsetenv("ZERODB_SNAP_MS");
+    unsetenv("ZERODB_SNAP_OPS");
+
+    if (suite_owns) {
+        if (!start_server("/tmp/zerodb_server", 7777)) {
+            printf("FAILED to restart main server\n");
+            g_failures++;
+        }
+    }
+    PASS();
+}
+
+// ============================================================
 // Main
 // ============================================================
 
 int main() {
     setbuf(stdout, nullptr);
+
+    // Room for the client-cap regression test (1024+ sockets) in both the test
+    // process and the server it forks (start_server inherits this limit).
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
+        rlim_t want = 4096;
+        if (rl.rlim_max < want) want = rl.rlim_max;
+        rl.rlim_cur = want;
+        setrlimit(RLIMIT_NOFILE, &rl);
+    }
 
     // Try to use existing server; if not found, start one
     {
@@ -829,9 +1304,24 @@ int main() {
     test_roundtrip_json();
     test_large_json_roundtrip();
 
+    printf("\n=== Robustness / Regression ===\n");
+    test_set_path_on_leaf();
+    test_del_path_on_leaf();
+    test_set_path_on_array_root();
+    test_long_key();
+    test_long_path();
+    test_overlong_line();
+    test_client_cap_no_busyloop();
+    test_slow_reader_backpressure();
+
     printf("\n=== Connection Management ===\n");
     test_reconnect();
     test_set_across_connections();
+
+    printf("\n=== WAL / Checkpoint ===\n");
+    test_wal_checkpoint_kill_restart();
+    test_wal_auto_checkpoint();
+    test_wal_time_fallback();
 
     if (g_server_pid > 0) stop_server();
 

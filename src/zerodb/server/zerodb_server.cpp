@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/stat.h>
 
 #if defined(USE_STD)
   #include "zerodb/stl/all.hpp"
@@ -29,6 +30,42 @@
 
 static const size_t MAX_CLIENTS = 1024;   // cap on concurrent connections
 static const size_t INPUT_CAP  = 1 << 16; // per-client read buffer / max command line
+static const size_t OUTPUT_HIGH_WATERMARK = 1u << 20; // pause reads above this pending-output size
+static const size_t OUTPUT_LOW_WATERMARK  = 1u << 16; // resume reads once output drains below this
+
+// Snapshot/checkpoint cadence. A snapshot bounds replay on restart: instead of
+// replaying the whole log, recovery loads the snapshot and replays only the
+// active log written since. Triggered by mutation count, with a time fallback
+// (so a burst-then-quiet workload still checkpoints) that only fires when there
+// is something to capture. Both thresholds can be overridden at startup via the
+// ZERODB_SNAP_OPS and ZERODB_SNAP_MS environment variables.
+static const uint64_t SNAPSHOT_EVERY_OPS = 100000;
+static const uint64_t SNAPSHOT_EVERY_MS  = 30000;
+
+static uint64_t snap_every_ops()
+{
+    const char *v = std::getenv("ZERODB_SNAP_OPS");
+    if (v && *v) { long n = std::atol(v); if (n > 0) return (uint64_t)n; }
+    return SNAPSHOT_EVERY_OPS;
+}
+
+static uint64_t snap_every_ms()
+{
+    const char *v = std::getenv("ZERODB_SNAP_MS");
+    if (v && *v) { long n = std::atol(v); if (n > 0) return (uint64_t)n; }
+    return SNAPSHOT_EVERY_MS;
+}
+
+// WAL/checkpoint state (set in main; mutated from dispatch_command and the
+// event loop, both on the single server thread).
+static const char *g_data_dir = nullptr;
+static uint64_t g_ops_since_snapshot = 0;
+static uint64_t g_last_snapshot_ms = 0;
+
+static uint64_t now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 // ---- Raw I/O helpers ----
 
@@ -42,12 +79,14 @@ struct ReadBuf {
     ReadBuf() : pos(0), end(0) {}
 
     // Copy one \n-terminated line into dst. Returns its length, or -1 if no
-    // complete line is buffered yet.
+    // complete line is buffered yet, or -2 if the line is longer than dst_size
+    // (defensive: with dst == INPUT_CAP a longer line triggers read_more's -4
+    // before it is ever fully buffered).
     ssize_t get_line(char *dst, size_t dst_size) {
         for (size_t i = pos; i < end; i++) {
             if (buf[i] == '\n') {
                 size_t len = i - pos;
-                if (len >= dst_size) len = dst_size - 1;
+                if (len >= dst_size) return -2;
                 std::memcpy(dst, buf + pos, len);
                 dst[len] = '\0';
                 if (len > 0 && dst[len - 1] == '\r') dst[--len] = '\0';
@@ -60,8 +99,9 @@ struct ReadBuf {
 };
 
 // Read whatever is available into the buffer.
-// Returns: >0 bytes appended, 0 on EOF, -1 on EAGAIN, -2 on error/overlong
-// line (line larger than INPUT_CAP), -3 on EINTR (caller retries).
+// Returns: >0 bytes appended, 0 on EOF, -1 on EAGAIN, -2 on error,
+// -3 on EINTR (caller retries), -4 on overlong line (a single line larger
+// than the input buffer).
 static ssize_t read_more(int fd, ReadBuf &rb) {
     if (rb.end == sizeof(rb.buf)) {
         if (rb.pos > 0) {
@@ -69,7 +109,7 @@ static ssize_t read_more(int fd, ReadBuf &rb) {
             rb.end -= rb.pos;
             rb.pos = 0;
         } else {
-            return -2; // single line larger than the input buffer
+            return -4; // single line larger than the input buffer
         }
     }
     ssize_t n = ::read(fd, rb.buf + rb.end, sizeof(rb.buf) - rb.end);
@@ -92,11 +132,10 @@ static const char *skip_spaces(const char *p) {
     return p;
 }
 
-static const char *next_token(const char *p, char *out, size_t out_size) {
+static const char *next_token(const char *p, std::string &out) {
     p = skip_spaces(p);
-    size_t i = 0;
-    while (*p && *p != ' ' && *p != '\t' && i + 1 < out_size) out[i++] = *p++;
-    out[i] = '\0';
+    out.clear();
+    while (*p && *p != ' ' && *p != '\t') out.push_back(*p++);
     return p;
 }
 
@@ -116,18 +155,26 @@ static void dispatch_command(const char *p, DocumentStore<> &store, WalWriter *w
 
     if (strcmp(p, "PING") == 0 || strcmp(p, "ping") == 0) { out += "PONG\n"; return; }
     if (strcmp(p, "QUIT") == 0 || strcmp(p, "quit") == 0) { wants_close = true; return; }
+    if (strcmp(p, "SNAPSHOT") == 0 || strcmp(p, "snapshot") == 0) {
+        if (!g_data_dir || !wal) { out += "ERR no WAL\n"; return; }
+        if (wal->checkpoint(g_data_dir, store) < 0) { out += "ERR checkpoint failed\n"; return; }
+        g_ops_since_snapshot = 0;
+        g_last_snapshot_ms = now_ms();
+        out += "OK\n";
+        return;
+    }
     if (strcmp(p, "HELP") == 0) {
-        out += "JSON.SET key path json\nJSON.GET key [path]\nJSON.DEL key path\nPING\nQUIT\n";
+        out += "JSON.SET key path json\nJSON.GET key [path]\nJSON.DEL key path\nSNAPSHOT\nPING\nQUIT\n";
         return;
     }
 
     if (strncmp(p, "JSON.SET", 8) == 0 && (p[8] == ' ' || p[8] == '\t')) {
         p = skip_spaces(p + 8);
-        char key[256], path[4096];
-        p = next_token(p, key, sizeof(key));
-        if (!*key) { out += "ERR missing key\n"; return; }
-        p = next_token(p, path, sizeof(path));
-        if (!*path) { out += "ERR missing path\n"; return; }
+        std::string key, path;
+        p = next_token(p, key);
+        if (key.empty()) { out += "ERR missing key\n"; return; }
+        p = next_token(p, path);
+        if (path.empty()) { out += "ERR missing path\n"; return; }
         p = skip_spaces(p);
         if (!*p) { out += "ERR missing value\n"; return; }
         const char *val_start = p;
@@ -135,24 +182,27 @@ static void dispatch_command(const char *p, DocumentStore<> &store, WalWriter *w
         JsonNode *val = JsonParser<>::parse(val_start, std::strlen(val_start));
         if (!val) { out += "ERR invalid JSON\n"; return; }
 
-        if (!store.get_doc(key)) {
+        if (!store.get_doc(key.c_str())) {
             JsonNode *empty = JsonParser<>::parse("{}", 2);
-            store.set_doc(key, empty);
+            store.set_doc(key.c_str(), empty);
         }
-        store.set(key, path, val);
-        wal_push(wal, WalEntry{OpCode::SET, String<>(key), String<>(path), String<>(val_start)});
+        if (!store.set(key.c_str(), path.c_str(), val)) {
+            out += "ERR cannot set path\n"; // val was released by the store
+            return;
+        }
+        wal_push(wal, WalEntry{OpCode::SET, String<>(key.c_str()), String<>(path.c_str()), String<>(val_start)});
+        g_ops_since_snapshot++;
         out += "OK\n";
         return;
     }
 
     if (strncmp(p, "JSON.GET", 8) == 0 && (p[8] == ' ' || p[8] == '\t')) {
         p = skip_spaces(p + 8);
-        char key[256], path[INPUT_CAP];
-        p = next_token(p, key, sizeof(key));
-        if (!*key) { out += "ERR missing key\n"; return; }
-        p = next_token(p, path, sizeof(path));
-        const char *path_arg = *p || path[0] ? path : nullptr;
-        std::string result = store.get(key, path_arg);
+        std::string key, path;
+        p = next_token(p, key);
+        if (key.empty()) { out += "ERR missing key\n"; return; }
+        p = next_token(p, path);
+        std::string result = store.get(key.c_str(), path.empty() ? nullptr : path.c_str());
         out.append(result.data(), result.size());
         out += '\n';
         return;
@@ -160,13 +210,16 @@ static void dispatch_command(const char *p, DocumentStore<> &store, WalWriter *w
 
     if (strncmp(p, "JSON.DEL", 8) == 0 && (p[8] == ' ' || p[8] == '\t')) {
         p = skip_spaces(p + 8);
-        char key[256], path[4096];
-        p = next_token(p, key, sizeof(key));
-        if (!*key) { out += "ERR missing key\n"; return; }
-        p = next_token(p, path, sizeof(path));
-        if (!*path) { out += "ERR missing path\n"; return; }
-        bool ok = store.del(key, path);
-        if (ok) wal_push(wal, WalEntry{OpCode::DEL, String<>(key), String<>(path), String<>()});
+        std::string key, path;
+        p = next_token(p, key);
+        if (key.empty()) { out += "ERR missing key\n"; return; }
+        p = next_token(p, path);
+        if (path.empty()) { out += "ERR missing path\n"; return; }
+        bool ok = store.del(key.c_str(), path.c_str());
+        if (ok) {
+            wal_push(wal, WalEntry{OpCode::DEL, String<>(key.c_str()), String<>(path.c_str()), String<>()});
+            g_ops_since_snapshot++;
+        }
         out += ok ? "OK\n" : "ERR\n";
         return;
     }
@@ -182,37 +235,83 @@ struct Client {
     std::string out;   // pending replies
     size_t out_pos;    // bytes already written from out
     bool wants_close;  // QUIT or EOF seen; close once out is drained
+    bool read_paused;  // read backpressure: true while out exceeds the high watermark
 
-    Client(int fd_) : fd(fd_), out_pos(0), wants_close(false) {}
+    Client(int fd_) : fd(fd_), out_pos(0), wants_close(false), read_paused(false) {}
 };
+
+// Apply output backpressure. A client that never reads its replies must not
+// make us buffer output without bound: while pending output exceeds the high
+// watermark we stop polling that socket for reads (TCP then stalls the peer),
+// and resume only once output drains below the low watermark (hysteresis).
+static void update_read_pause(Client &c) {
+    if (c.out.size() >= OUTPUT_HIGH_WATERMARK) c.read_paused = true;
+    else if (c.out.size() < OUTPUT_LOW_WATERMARK) c.read_paused = false;
+}
 
 static void close_client(Client &c) {
     if (c.fd >= 0) { ::close(c.fd); c.fd = -1; }
 }
 
-static void process_lines(Client &c, DocumentStore<> &store, WalWriter *wal) {
+// Discard any remaining unread input before a clean close. Closing a socket
+// with unread data in the kernel buffer emits RST, which drops a pending
+// reply (e.g. the "ERR command too long" we just queued). Bounded so an
+// abusive peer that keeps sending can't stall us.
+static void drain_input(int fd) {
+    char tmp[4096];
+    size_t total = 0;
+    for (;;) {
+        ssize_t n = ::read(fd, tmp, sizeof(tmp));
+        if (n > 0) {
+            total += (size_t)n;
+            if (total > (1u << 20)) break;
+            continue;
+        }
+        if (n == 0) break;
+        if (errno == EINTR) continue;
+        break; // EAGAIN or hard error: nothing more to drain
+    }
+}
+
+// Drain buffered complete lines. Returns 0 normally, -2 if a line was too
+// long for the command buffer (connection must be closed).
+static int process_lines(Client &c, DocumentStore<> &store, WalWriter *wal) {
     char line[INPUT_CAP];
     ssize_t n;
     while (!c.wants_close && (n = c.rbuf.get_line(line, sizeof(line))) >= 0) {
         dispatch_command(skip_spaces(line), store, wal, c.out, c.wants_close);
     }
+    return n < -1 ? -2 : 0;
 }
 
 // Returns false if the connection must be closed now.
 static bool handle_readable(Client &c, DocumentStore<> &store, WalWriter *wal) {
-    process_lines(c, store, wal);
+    if (process_lines(c, store, wal) == -2) {
+        c.out += "ERR command too long\n";
+        c.wants_close = true;
+        return true;
+    }
     if (c.wants_close) return true;
     while (true) {
         ssize_t n = read_more(c.fd, c.rbuf);
         if (n > 0) {
-            process_lines(c, store, wal);
+            if (process_lines(c, store, wal) == -2) {
+                c.out += "ERR command too long\n";
+                c.wants_close = true;
+                return true;
+            }
             if (c.wants_close) return true;
             continue;
         }
         if (n == 0) { c.wants_close = true; return true; } // graceful EOF
         if (n == -3) continue;                             // EINTR
         if (n == -1) return true;                          // EAGAIN -> done reading
-        return false;                                      // error / overlong line
+        if (n == -4) {
+            c.out += "ERR command too long\n";
+            c.wants_close = true;
+            return true; // overlong single line: reply, then close
+        }
+        return false;                                      // hard read error
     }
 }
 
@@ -237,7 +336,7 @@ int main(int argc, char **argv) {
 
     int port = 6380;
     if (argc >= 2) port = atoi(argv[1]);
-    const char *wal_path = (argc >= 3 && argv[2][0] != '\0') ? argv[2] : nullptr;
+    const char *data_dir = (argc >= 3 && argv[2][0] != '\0') ? argv[2] : nullptr;
 
     int server_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (server_fd < 0) { perror("socket"); return 1; }
@@ -264,11 +363,15 @@ int main(int argc, char **argv) {
 
     DocumentStore<> store;
     WalWriter wal;
-    if (wal_path)
+    g_data_dir = data_dir;
+    g_last_snapshot_ms = now_ms();
+    if (data_dir)
     {
-        WalWriter::recover(wal_path, store);
-        wal.start(wal_path);
-        fprintf(stderr, "ZeroDB WAL enabled: %s\n", wal_path);
+        mkdir(data_dir, 0755); // ignore EEXIST
+        WalWriter::recover_from_dir(data_dir, store);
+        std::string active_log = std::string(data_dir) + "/store.log";
+        wal.start(active_log.c_str());
+        fprintf(stderr, "ZeroDB WAL enabled: %s\n", data_dir);
         fflush(stderr);
     }
 
@@ -278,9 +381,13 @@ int main(int argc, char **argv) {
     while (true) {
         pfds.clear();
         pfds.reserve(clients.size() + 1);
-        pfds.push_back({server_fd, POLLIN, 0});
+        // At the client cap we drop the listener's POLLIN interest; otherwise
+        // poll() returns immediately on a pending backlog connection and we
+        // busy-loop. Re-armed automatically once a client is removed.
+        short listen_ev = clients.size() < MAX_CLIENTS ? POLLIN : 0;
+        pfds.push_back({server_fd, listen_ev, 0});
         for (const Client &c : clients) {
-            short ev = POLLIN;
+            short ev = c.read_paused ? 0 : POLLIN;
             if (c.out_pos < c.out.size()) ev |= POLLOUT;
             pfds.push_back({c.fd, ev, 0});
         }
@@ -313,20 +420,38 @@ int main(int argc, char **argv) {
             short rev = pfds[i].revents;
 
             if (rev & (POLLERR | POLLNVAL)) { close_client(c); continue; }
+            if (rev & POLLHUP) c.wants_close = true; // peer gone: drain pending replies, then close
             if (rev & POLLIN) {
-                if (!handle_readable(c, store, wal_path ? &wal : nullptr)) { close_client(c); continue; }
+                if (!handle_readable(c, store, data_dir ? &wal : nullptr)) { close_client(c); continue; }
                 if (c.fd < 0) continue;
-                flush_out(c); // opportunistic write while the socket is likely writable
+                if (!flush_out(c)) { close_client(c); continue; } // opportunistic write
+                update_read_pause(c);
             }
             if (c.fd < 0) continue;
             if (rev & POLLOUT) {
                 if (!flush_out(c)) { close_client(c); continue; }
+                update_read_pause(c);
             }
-            if (c.wants_close && c.out_pos == c.out.size()) close_client(c);
+            if (c.wants_close && c.out_pos == c.out.size()) { drain_input(c.fd); close_client(c); }
         }
 
         clients.erase(std::remove_if(clients.begin(), clients.end(),
                       [](const Client &c) { return c.fd < 0; }), clients.end());
+
+        // Snapshot/checkpoint: bounded by mutation count, with a time fallback
+        // that only fires when there are unsnapshotted mutations (an idle
+        // server must not churn out snapshots).
+        if (data_dir)
+        {
+            uint64_t now = now_ms();
+            if (g_ops_since_snapshot >= snap_every_ops() ||
+                (g_ops_since_snapshot > 0 && (now - g_last_snapshot_ms) >= snap_every_ms()))
+            {
+                wal.checkpoint(data_dir, store);
+                g_ops_since_snapshot = 0;
+                g_last_snapshot_ms = now;
+            }
+        }
     }
 
     close(server_fd);

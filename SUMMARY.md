@@ -18,7 +18,7 @@
 │                    Server (network via TCP)            │
 │                                                        │
 │  Client ──→ ZeroDB Server (event loop, single-threaded cmds)│
-│             WAL opt-in: zerodb_server <port> <wal>     │
+│             WAL opt-in: zerodb_server <port> <data_dir>  │
 │  Client ──→ Redis + RedisJSON    (multi-threaded)      │
 │                                                        │
 │  All network: TCP latency dominates                    │
@@ -68,8 +68,8 @@
 | nested path (WAL) | 41 ns | 50 ns | — | — |
 | **Type** | _library_ | _library_ | _server_ | _server_ |
 
-> Library WAL rows exercise the in-process `WalWriter`; the server WAL
-> (`zerodb_server <port> <wal_path>`) is not benchmarked.
+> Library WAL rows exercise the in-process `WalWriter`; the server journal
+> (`zerodb_server <port> <data_dir>`) is not benchmarked.
 
 ### Multi-Client Stress Test (5 concurrent clients × 20,000 ops = 100,000 mixed SET/GET/DEL)
 
@@ -154,16 +154,22 @@ g++ -std=c++17 -O2 -I src -o /tmp/bench_zerodb_server_std tests/benchmark.cpp -l
 /tmp/bench_zerodb_server_std
 ```
 
-### 5. Server WAL Persistence (opt-in)
+### 5. Server Persistence Journal (opt-in)
 
 ```bash
-/tmp/zerodb_server 6380 /tmp/zerodb.wal &   # recover + persist to /tmp/zerodb.wal
+/tmp/zerodb_server 6380 /tmp/zerodb_data &   # data dir: snapshot + journal archive
 # talk to it with any TCP client (plain-text line protocol).
 # QUIT makes the server close the connection so any nc variant exits cleanly:
 { printf 'JSON.SET k $ {"a":1}\nQUIT\n'; sleep 0.2; } | nc 127.0.0.1 6380
-# kill -9 and restart with the same WAL path → state is replayed from the log
+# kill -9 and restart with the same data dir → state replayed from snapshot + log
 { printf 'JSON.GET k\nQUIT\n'; sleep 0.2; } | nc 127.0.0.1 6380
 ```
+
+The data dir holds the latest snapshot (`store.snap`), the active log
+(`store.log`), and sealed/archived segments (`store.log.<seq>`). Checkpoints
+(snapshot + log rotation) run after `ZERODB_SNAP_OPS` mutations (default
+100,000) or `ZERODB_SNAP_MS` ms of unsnapshotted mutations (default 30,000),
+and can be forced on demand with the `SNAPSHOT` command.
 
 ### 6. SQLite + JSON1 Embedded Benchmark (optional, not in active suite)
 
@@ -217,10 +223,14 @@ ops each), multi-threaded stress (5 threads × 20k ops).
    only `String`/`Vector` differ (SSO + arena vs `std::string`/`std::vector`).
    Std is ~5-15% slower on some deep-path reads.
 
-7. **WAL is opt-in**: CLI via `WAL.START`, server via a second CLI argument
-   (`zerodb_server <port> <wal_path>`). Recovery replays the log on startup,
-   including auto-creating missing root documents for nested SETs. The async
-   flush (10 ms cadence) trades a small crash window for zero write-path cost.
+7. **Persistence is opt-in ("WAL")**: CLI via `WAL.START`, server via a second
+   CLI argument (`zerodb_server <port> <data_dir>`). Recovery replays the
+   snapshot (if any) plus the active log tail, auto-creating missing root
+   documents for nested SETs. Checkpoints periodically snapshot the store and
+   seal/rotate the log so replay stays bounded. It is a **write-behind journal
+   (`fflush`-only), not strict write-ahead**: the async flush (10 ms cadence)
+   trades a ~10 ms crash-loss window (acked-but-unflushed writes) for zero
+   write-path cost.
 
 8. **Nagle's Algorithm + Delayed ACK Deadlock**: Server sends tiny 2-byte
    `"1\n"` responses. With Nagle on (default), the kernel buffers these while the

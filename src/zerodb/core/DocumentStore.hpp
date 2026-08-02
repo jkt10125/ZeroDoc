@@ -1,4 +1,5 @@
 #include <cstring>
+#include <cstdlib>
 #include <string>
 
 ZERODB_CORE_BEGIN
@@ -81,8 +82,7 @@ public:
             else path += 1;
             if (!*path) { set_doc(key, value); return true; }
         }
-        resolve_for_set(doc, path, value);
-        return true;
+        return resolve_for_set(doc, path, value);
     }
 
     JsonNode *get_node(const char *key, const char *path)
@@ -126,6 +126,27 @@ public:
         }
         if (!*path) { del_doc(key); return true; }
         return resolve_for_del(doc, path);
+    }
+
+    size_t doc_count() const
+    {
+        return m_index.size();
+    }
+
+    // Serialize every document to JSON. `fn(key, key_len, json, json_len)`
+    // is invoked with a JSON string that is owned by the callee and valid
+    // only for the duration of the call. The store must not be mutated while
+    // this runs (the caller serializes between command batches).
+    template <typename Fn>
+    void for_each_doc(Fn &&fn) const
+    {
+        for (size_t i = 0; i < m_index.size(); i++)
+        {
+            size_t slen;
+            char *s = serialize_fast(m_index[i].root, &slen);
+            fn(m_index[i].key.c_str(), m_index[i].key.size(), s, slen);
+            std::free(s);
+        }
     }
 
 private:
@@ -262,7 +283,10 @@ private:
         return node;
     }
 
-    static void resolve_for_set(JsonNode *node, const char *path, JsonNode *value)
+    // Returns true if `value` was attached to the tree, false if the path
+    // could not be resolved (in which case `value` is released by this
+    // function; the caller must not use it afterwards).
+    static bool resolve_for_set(JsonNode *node, const char *path, JsonNode *value)
     {
         while (node && path && *path)
         {
@@ -271,16 +295,26 @@ private:
 
             if (!rest)
             {
-                size_t idx;
-                if (is_array_index(path, len, idx) && node->type == JsonType::Array)
+                if (node->type == JsonType::Array)
                 {
-                    auto &arr = std::get<Vector<JsonNode *>>(node->data);
-                    if (idx < arr.size())
+                    size_t idx;
+                    if (is_array_index(path, len, idx))
                     {
-                        destroy_tree(arr[idx]);
-                        arr[idx] = value;
+                        auto &arr = std::get<Vector<JsonNode *>>(node->data);
+                        if (idx < arr.size())
+                        {
+                            destroy_tree(arr[idx]);
+                            arr[idx] = value;
+                            return true;
+                        }
                     }
-                    return;
+                    destroy_tree(value); // out-of-bounds index / named segment on an array
+                    return false;
+                }
+                if (node->type != JsonType::Object)
+                {
+                    destroy_tree(value); // leaf node can't host a property
+                    return false;
                 }
                 auto &props = std::get<Vector<JsonProperty>>(node->data);
                 bool found = false;
@@ -301,13 +335,17 @@ private:
                     uint32_t h = fnv1a_hash(k.c_str(), k.size());
                     props.push_back({std::move(k), value, h});
                 }
-                return;
+                return true;
             }
 
             JsonNode *child = resolve_segment(node, path, len);
             if (!child)
             {
-                if (node->type != JsonType::Object) return;
+                if (node->type != JsonType::Object)
+                {
+                    destroy_tree(value); // can't descend into a leaf node
+                    return false;
+                }
                 child = make_node(JsonType::Object);
                 auto &props = std::get<Vector<JsonProperty>>(node->data);
                 DefaultString k = make_key(path, len);
@@ -317,6 +355,7 @@ private:
             node = child;
             path = rest;
         }
+        return true;
     }
 
     static bool resolve_for_del(JsonNode *node, const char *path)
@@ -328,18 +367,22 @@ private:
 
             if (!rest)
             {
-                size_t idx;
-                if (is_array_index(path, len, idx) && node->type == JsonType::Array)
+                if (node->type == JsonType::Array)
                 {
-                    auto &arr = std::get<Vector<JsonNode *>>(node->data);
-                    if (idx < arr.size())
+                    size_t idx;
+                    if (is_array_index(path, len, idx))
                     {
-                        destroy_tree(arr[idx]);
-                        arr.erase(idx);
-                        return true;
+                        auto &arr = std::get<Vector<JsonNode *>>(node->data);
+                        if (idx < arr.size())
+                        {
+                            destroy_tree(arr[idx]);
+                            arr.erase(idx);
+                            return true;
+                        }
                     }
                     return false;
                 }
+                if (node->type != JsonType::Object) return false;
                 auto &props = std::get<Vector<JsonProperty>>(node->data);
                 for (size_t i = 0; i < props.size(); i++)
                 {

@@ -9,7 +9,7 @@ Key updates reflected in design.md:
     namespaces by each variant's all.hpp umbrella header
   - DocumentStore uses Vector<Entry> (linear scan), NOT a hash map
   - DocumentStore has zero thread safety (no locks, no atomics)
-  - WAL is opt-in (CLI WAL.START or server <port> <wal_path>), NOT active by default
+  - WAL is opt-in (CLI WAL.START or server <port> <data_dir>), NOT active by default
   - Server is event-driven (non-blocking sockets + poll()); command execution
     is single-threaded, so idle/slow clients no longer block the others
   - Nagle's Algorithm + Delayed ACK deadlock fix (TCP_NODELAY)
@@ -21,3 +21,12 @@ Key updates reflected in design.md:
     for 5×20k); read p50 dropped ~2x (1.5 µs vs 3.0 µs)
   - WAL fix: server restart with an existing log no longer writes a redundant
     second header (m_file_size is seeded from the file size)
+  - WAL data dir: store.snap (v2 snapshot) + store.log (active) + store.log.<seq>
+    (sealed, archived segments kept for history). Checkpoint = drain log, fsync
+    snapshot, seal+rotate; snapshot is durable before rotation so sealed segments
+    are never replayed in steady state. Triggered by ZERODB_SNAP_OPS mutations or
+    ZERODB_SNAP_MS time fallback, or the SNAPSHOT command. Recovery loads the
+    snapshot and replays only segments newer than it + the active tail. The
+    journal is write-behind and fflush-only (10 ms flush loop, no fsync) — NOT
+    strict write-ahead — so a hard crash may lose the last ~10 ms of
+    acknowledged writes; only the snapshot is fsync'd.

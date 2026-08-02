@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 #include <cstdlib>
+#include <sys/stat.h>
 
 #ifdef USE_STD
 #include "zerodb/stl/all.hpp"
@@ -896,6 +897,145 @@ static void test_wal_roundtrip()
 }
 
 // ============================================================
+// Snapshot / Checkpoint Tests
+// ============================================================
+
+static bool file_exists_c(const char *path)
+{
+    FILE *f = std::fopen(path, "rb");
+    if (!f) return false;
+    std::fclose(f);
+    return true;
+}
+
+static void clear_dir_logs(const char *dir)
+{
+    std::string cmd = std::string("rm -f ") + dir + "/store.*";
+    std::system(cmd.c_str());
+}
+
+static void test_snapshot_roundtrip()
+{
+    TEST("snapshot: write + load roundtrip");
+    const char *dir = "/tmp/zd_snap_test";
+    mkdir(dir, 0755);
+    clear_dir_logs(dir);
+
+    DocumentStore<> store;
+    store.set_doc("doc1", JsonParser<>::parse(JSON("{\"x\":10}")));
+    store.set_doc("doc2", JsonParser<>::parse(JSON("{\"y\":[1,2,3]}")));
+
+    CHECK(WalWriter::write_snapshot(dir, store, 5), "write snapshot");
+
+    DocumentStore<> loaded;
+    uint32_t seq = 0;
+    CHECK(WalWriter::load_snapshot(dir, loaded, seq), "load snapshot");
+    CHECK(seq == 5, "last_sealed_seq preserved");
+    CHECK(loaded.get_doc("doc1") != nullptr, "doc1 loaded");
+    CHECK(std::get<int64_t>(loaded.get_node("doc1", "x")->data) == 10, "doc1.x=10");
+    CHECK(loaded.get_doc("doc2") != nullptr, "doc2 loaded");
+    JsonNode *arr = loaded.get_node("doc2", "y");
+    CHECK(arr != nullptr && arr->type == JsonType::Array, "doc2.y is array");
+    CHECK(std::get<Vector<JsonNode *>>(arr->data).size() == 3, "doc2.y has 3 elems");
+    PASS();
+}
+
+static void test_checkpoint_recover_from_dir()
+{
+    TEST("checkpoint: seal segment, recover snap + tail");
+    const char *dir = "/tmp/zd_ckpt_test";
+    mkdir(dir, 0755);
+    clear_dir_logs(dir);
+    std::string active = std::string(dir) + "/store.log";
+
+    DocumentStore<> store;
+    store.set_doc("doc1", JsonParser<>::parse(JSON("{\"a\":1}")));
+    store.set_doc("doc2", JsonParser<>::parse(JSON("{\"b\":2}")));
+
+    WalWriter w;
+    CHECK(w.start(active.c_str()), "wal start");
+    w.buffer().try_push(WalEntry{OpCode::SET, String<>("doc1"), String<>(), String<>("{\"a\":1}")});
+    w.buffer().try_push(WalEntry{OpCode::SET, String<>("doc2"), String<>(), String<>("{\"b\":2}")});
+    w.stop(); // flush records into store.log
+
+    CHECK(w.checkpoint(dir, store) == 0, "first checkpoint seals seg 0");
+    CHECK(file_exists_c((std::string(dir) + "/store.snap").c_str()), "store.snap written");
+    CHECK(file_exists_c((std::string(dir) + "/store.log.0").c_str()), "store.log.0 sealed");
+
+    // More mutations land in the fresh active log
+    store.set_doc("doc3", JsonParser<>::parse(JSON("{\"c\":3}")));
+    w.buffer().try_push(WalEntry{OpCode::SET, String<>("doc3"), String<>(), String<>("{\"c\":3}")});
+    w.stop(); // flush doc3 into the new store.log
+
+    DocumentStore<> recovered;
+    WalWriter::recover_from_dir(dir, recovered);
+    CHECK(recovered.get_doc("doc1") != nullptr &&
+          std::get<int64_t>(recovered.get_node("doc1", "a")->data) == 1, "doc1 recovered");
+    CHECK(recovered.get_doc("doc2") != nullptr &&
+          std::get<int64_t>(recovered.get_node("doc2", "b")->data) == 2, "doc2 recovered");
+    CHECK(recovered.get_doc("doc3") != nullptr &&
+          std::get<int64_t>(recovered.get_node("doc3", "c")->data) == 3, "doc3 from tail");
+
+    // A second checkpoint seals the segment holding doc3 and re-covers everything
+    CHECK(w.checkpoint(dir, store) == 1, "second checkpoint seals seg 1");
+    w.stop();
+    CHECK(file_exists_c((std::string(dir) + "/store.log.1").c_str()), "store.log.1 sealed");
+
+    DocumentStore<> recovered2;
+    WalWriter::recover_from_dir(dir, recovered2);
+    CHECK(recovered2.get_node("doc3", "c") != nullptr &&
+          std::get<int64_t>(recovered2.get_node("doc3", "c")->data) == 3, "doc3 after 2nd checkpoint");
+    PASS();
+}
+
+static void test_recover_no_snapshot()
+{
+    TEST("recover without snapshot replays all segments");
+    const char *dir = "/tmp/zd_nosnap_test";
+    mkdir(dir, 0755);
+    clear_dir_logs(dir);
+    std::string active = std::string(dir) + "/store.log";
+
+    DocumentStore<> store;
+    store.set_doc("doc1", JsonParser<>::parse(JSON("{\"a\":1}")));
+    store.set_doc("doc2", JsonParser<>::parse(JSON("{\"b\":2}")));
+
+    WalWriter w;
+    w.start(active.c_str());
+    w.buffer().try_push(WalEntry{OpCode::SET, String<>("doc1"), String<>(), String<>("{\"a\":1}")});
+    w.buffer().try_push(WalEntry{OpCode::SET, String<>("doc2"), String<>(), String<>("{\"b\":2}")});
+    w.stop();
+    CHECK(w.checkpoint(dir, store) == 0, "seal seg 0");
+
+    store.set_doc("doc3", JsonParser<>::parse(JSON("{\"c\":3}")));
+    w.buffer().try_push(WalEntry{OpCode::SET, String<>("doc3"), String<>(), String<>("{\"c\":3}")});
+    w.stop();
+
+    // Lose the snapshot (crashed checkpoint / storage loss): recovery must fall
+    // back to a full replay of the archived segment plus the active log.
+    std::remove((std::string(dir) + "/store.snap").c_str());
+
+    DocumentStore<> recovered;
+    WalWriter::recover_from_dir(dir, recovered);
+    CHECK(recovered.get_node("doc1", "a") != nullptr &&
+          std::get<int64_t>(recovered.get_node("doc1", "a")->data) == 1, "doc1");
+    CHECK(recovered.get_node("doc2", "b") != nullptr &&
+          std::get<int64_t>(recovered.get_node("doc2", "b")->data) == 2, "doc2");
+    CHECK(recovered.get_node("doc3", "c") != nullptr &&
+          std::get<int64_t>(recovered.get_node("doc3", "c")->data) == 3, "doc3");
+    PASS();
+}
+
+static void test_recover_empty_dir()
+{
+    TEST("recover: empty/missing dir is a no-op");
+    DocumentStore<> store;
+    WalWriter::recover_from_dir("/tmp/zd_no_such_dir_xyz", store);
+    CHECK(store.get_doc("x") == nullptr, "no docs");
+    PASS();
+}
+
+// ============================================================
 // Allocator Tests (custom only)
 // ============================================================
 
@@ -1004,6 +1144,12 @@ int main()
     test_wal_del_recovery();
     test_wal_empty_file();
     test_wal_roundtrip();
+
+    printf("\n=== Snapshot / Checkpoint Tests ===\n");
+    test_snapshot_roundtrip();
+    test_checkpoint_recover_from_dir();
+    test_recover_no_snapshot();
+    test_recover_empty_dir();
 
 #ifndef USE_STD
     printf("\n=== Allocator Tests ===\n");

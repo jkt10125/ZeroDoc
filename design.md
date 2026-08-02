@@ -7,9 +7,10 @@ embedded/latency-sensitive environments.  It provides a Redis-style key–docume
 interface with JSONPath-like nested property access — all in header-only C++17
 with zero external dependencies.
 
-Persistence (write-ahead log) is **opt-in**: the CLI starts it with `WAL.START`,
-and the server enables it via a second CLI argument (`zerodb_server <port>
-<wal_path>`). The library itself is always in-memory.
+Persistence is **opt-in** and implemented as an *append-only journal* (referred
+to as "WAL" in the code and CLI): the CLI starts it with `WAL.START`, and the
+server enables it via a second CLI argument (`zerodb_server <port> <data_dir>`).
+The library itself is always in-memory.
 
 ---
 
@@ -86,15 +87,15 @@ This lets you:
 ├─────────────────────────────────────────────┤
 │  ┌─ WalWriter ──┐  (opt-in)                 │
 │  │  Background   │  Lock-free SPSC ring     │
-│  │  flush thread │  buffer + binary log     │
+│  │  flush thread │  buffer + binary journal │
 │  └───────────────┘                           │
 └─────────────────────────────────────────────┘
 ```
 
-> Core + container layers live in `src/zerodb/{core,custom,stl}/`. The WAL is
-> instantiated only when explicitly enabled: `WAL.START` in the CLI, or a
-> `wal_path` argument to the server. Without that, the server and benchmarks are
-> purely in-memory.
+> Core + container layers live in `src/zerodb/{core,custom,stl}/`. The journal
+> ("WAL") is instantiated only when explicitly enabled: `WAL.START` in the CLI,
+> or a `data_dir` argument to the server. Without that, the server and
+> benchmarks are purely in-memory.
 
 ---
 
@@ -232,14 +233,17 @@ rte_ring:
 
 ### 7. WAL Writer (`src/zerodb/core/WalWriter.hpp`) — Opt-in
 
-Background thread that drains the ring buffer and writes entries to a binary
-file, plus a static `recover()` function for crash recovery.
+Background thread that drains the ring buffer and appends entries to a binary
+journal file, plus a static `recover()` function for crash recovery. This is a
+**write-behind** journal, not strict write-ahead logging: a mutation is applied
+to memory and acknowledged *before* its record is flushed, and the file is
+`fflush`-only (no `fsync`) — see the durability note below.
 
 Only the CLI tools (`zerodb_cli_custom.cpp`, `zerodb_cli_std.cpp`)
 instantiate a `WalWriter` when the user runs `WAL.START`. The server
-(`zerodb_server.cpp`) supports WAL via an optional second CLI argument
-(`zerodb_server <port> <wal_path>`); without it the server and all
-benchmarks use `DocumentStore` directly with **no WAL**.
+(`zerodb_server.cpp`) enables the journal via an optional second CLI argument
+(`zerodb_server <port> <data_dir>`); without it the server and all
+benchmarks use `DocumentStore` directly with **no journal**.
 
 **Binary format** (`flush_all`):
 
@@ -264,6 +268,72 @@ benchmarks use `DocumentStore` directly with **no WAL**.
 5. On any read failure (truncated/corrupt), stop replay — partial recovery is
    accepted.
 
+### 7b. Snapshots & Checkpoints (archive directory layout)
+
+A journal with no snapshot must be replayed in full on restart, so recovery time
+grows with log size. To bound that, the server periodically **checkpoints**: it
+snapshots the
+whole in-memory store to disk, then seals the active log into an archived
+segment and starts a fresh one. Old segments are **retained** (not deleted) so
+the archive preserves history; recovery never needs them in steady state.
+
+**Directory layout** (the WAL argument is now a *data directory*):
+
+```
+<dir>/store.snap        latest full snapshot (v2 format, overwritten each checkpoint)
+<dir>/store.log         active journal segment (v1 record format)
+<dir>/store.log.<seq>   sealed, archived segments (seq = 0, 1, 2, ...)
+```
+
+**Snapshot format** (`write_snapshot` / `load_snapshot`):
+
+```
+[magic: u32 = 0x5A455230][version: u16 = 2][last_sealed_seq: u32][doc_count: u32]
+  ┌─ [key_len: u16][key: bytes][json_len: u32][json: bytes]
+  └─ repeated for each document (serialized with serialize_fast)
+```
+
+The snapshot is written to `store.snap.tmp`, `fsync`ed, atomically
+`rename`d to `store.snap`, then the directory is `fsync`ed — so a crash can
+never leave a torn snapshot visible.
+
+**Checkpoint ordering** (`WalWriter::checkpoint`), all on the single server
+thread between command batches:
+
+1. `stop()` joins the flush thread and drains the ring into the active log.
+2. Compute `next_seq = max_sealed_seq(dir) + 1`.
+3. `write_snapshot(dir, store, next_seq)` — the snapshot captures the state at
+   the end of the active log. On failure, nothing is rotated and the WAL keeps
+   appending (safe back-off).
+4. Rename `store.log` → `store.log.<next_seq>`, start a fresh active log.
+
+Because the snapshot is durable *before* the active log is sealed, a sealed
+segment is always fully covered by the snapshot that sealed it — archived
+segments are never replayed in steady state. The `last_sealed_seq` field still
+lets recovery defensively replay any segment with a higher sequence number
+(a window left by a crash mid-checkpoint).
+
+**Recovery** (`recover_from_dir`):
+1. Load `store.snap` (if valid).
+2. Replay archived segments with `seq > last_sealed_seq`, then the active
+   `store.log`.
+3. With no snapshot, replay every archived segment plus the active log — the
+   classic full-log behavior, so a pre-snapshot directory recovers unchanged.
+
+**Checkpoint trigger** (server): `ZERODB_SNAP_OPS` (default 100,000) mutations,
+or a `ZERODB_SNAP_MS` (default 30,000) time fallback that only fires when there
+are unsnapshotted mutations (an idle server never churns snapshots). The
+`SNAPSHOT` command forces a checkpoint on demand.
+
+**Durability note**: the journal is **write-behind and `fflush`-only** — it is
+*not* strict write-ahead logging. A mutation is applied to memory and
+acknowledged to the client *before* its record is flushed, and the flush itself
+(10 ms cadence) stops at `fflush` (page cache), never `fsync`. A process crash
+can therefore lose the last ~10 ms of acknowledged-but-unflushed writes, and a
+power loss can additionally lose flushed-but-unfsynced writes. The snapshot is
+the only file given a strict `fsync`. This mirrors the existing opt-in,
+best-effort persistence contract.
+
 ---
 
 ## Key Design Decisions
@@ -276,8 +346,12 @@ benchmarks use `DocumentStore` directly with **no WAL**.
 | Linear object properties (`Vector<JsonProperty>`) | Faster than hash table for small objects (no hashing cost). |
 | Recursive-descent parser | O(n) time, no lookahead buffer, simple to prove correct. |
 | `int64_t` + `double` for numbers | Preserves integer precision; avoids `float` surprises. |
-| Lock-free ring buffer (WAL) | No mutex contention between application and WAL threads. |
-| WAL opt-in | Library, server, and benchmarks don't pay for persistence they don't need. |
+| Lock-free ring buffer (journal) | No mutex contention between application and journal threads. |
+| Journal opt-in | Library, server, and benchmarks don't pay for persistence they don't need. |
+| Write-behind, no `fsync` | Records are appended asynchronously after the ack (`fflush`-only); a bounded ~10 ms crash-loss window in exchange for zero write-path cost. |
+| Snapshots bound replay | Checkpointing the store keeps restart recovery to the snapshot + active log tail instead of the full log. |
+| Logs archived, not deleted | Sealed segments are retained in the data dir; recovery never needs them in steady state, but history survives for future PITR/compaction. |
+| Snapshot before rotate | A durable snapshot always precedes sealing the active log, so a sealed segment is always covered — no torn checkpoints. |
 | No thread safety in `DocumentStore` | Simplicity; callers provide their own serialization if needed. |
 | `get()` returns `std::string` | Caller gets an owned copy; no lifetime management of internal tree. |
 | `TCP_NODELAY` on all server sockets | Prevents Nagle+DelayedACK deadlock on tiny `"1\n"` responses. |
@@ -384,10 +458,10 @@ Or compile directly:
 g++ -std=c++17 -O2 -I src tests/test_comprehensive.cpp -o /tmp/test_custom -lpthread && /tmp/test_custom
 g++ -std=c++17 -O2 -I src -DUSE_STD tests/test_comprehensive.cpp -o /tmp/test_std -lpthread && /tmp/test_std
 
-# Server (custom / std), with optional WAL path
+# Server (custom / std), with optional WAL data directory
 g++ -std=c++17 -O2 -I src src/zerodb/server/zerodb_server.cpp -o /tmp/zerodb_server -lpthread
 /tmp/zerodb_server 6380
-/tmp/zerodb_server 6380 /tmp/zerodb.wal     # enable WAL persistence
+/tmp/zerodb_server 6380 /tmp/zerodb_data     # enable persistence (snapshot + journal archive)
 
 g++ -std=c++17 -O2 -I src -DUSE_STD src/zerodb/server/zerodb_server.cpp -o /tmp/zerodb_server_std -lpthread
 /tmp/zerodb_server_std 6382
@@ -399,6 +473,37 @@ g++ -std=c++17 -O2 -I src src/zerodb/cli/zerodb_cli_std.cpp -lpthread -o /tmp/ze
 /tmp/zerodb_cli_std
 ```
 
+### Running the Checks
+
+`make test` only compiles the three test binaries; `test_server` forks
+`/tmp/zerodb_server`, so build that first. The Makefile tracks timestamps, so
+if a build looks stale, `touch` the edited source before running `make`.
+
+```bash
+touch src/zerodb/core/WalWriter.hpp src/zerodb/core/DocumentStore.hpp \
+      src/zerodb/server/zerodb_server.cpp tests/test_comprehensive.cpp tests/test_server.cpp
+make server test        # builds /tmp/zerodb_server(_std) + the 3 test binaries
+
+/tmp/test_comprehensive      # unit tests, custom allocator   → expect "87, Passed: 87"
+/tmp/test_comprehensive_std  # unit tests, std containers      → expect "82, Passed: 82"
+/tmp/test_server             # server + persistence/checkpoint e2e → expect "50, Passed: 50"
+```
+
+`test_server` starts its own server on port 7777 (7778 if one is already
+listening) and kills any pre-existing 7777 listener first; it exercises the
+persistence journal with the `SNAPSHOT` command, kill -9 restarts, and the
+auto-checkpoint triggers
+via `ZERODB_SNAP_OPS` / `ZERODB_SNAP_MS`. Manual smoke test of the same path:
+
+```bash
+rm -rf /tmp/zd_smoke && mkdir -p /tmp/zd_smoke
+/tmp/zerodb_server 7777 /tmp/zd_smoke &
+# JSON.SET k1 $ {"a":1} ; JSON.SET k2 $ {"b":2} ; SNAPSHOT ; JSON.SET k3 $ {"c":3}
+kill -9 %1                 # hard crash; no graceful journal flush
+ls /tmp/zd_smoke           # store.snap, store.log.0 (sealed), store.log (tail)
+/tmp/zerodb_server 7777 /tmp/zd_smoke &   # JSON.GET k1/k2/k3 all recover
+```
+
 ### CLI Commands & Usage
 
 ```
@@ -406,8 +511,8 @@ JSON.SET   doc key.path "value"   — Set a value at a dot-path
 JSON.GET   doc key.path           — Get a value at a dot-path
 JSON.DEL   doc key.path           — Delete a property at a dot-path
 JSON.TYPE  doc key.path           — Return the JSON type of a value
-WAL.START  /path/to/wal.bin       — Start WAL background flush (opt-in)
-WAL.STOP                          — Stop WAL flush
+WAL.START  /path/to/wal.bin       — Start persistence journal flush (opt-in)
+WAL.STOP                          — Stop journal flush
 HELP                              — Print command summary
 QUIT                              — Exit
 ```
