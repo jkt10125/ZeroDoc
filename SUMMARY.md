@@ -17,7 +17,7 @@
 ┌────────────────────────────────────────────────────────┐
 │                    Server (network via TCP)            │
 │                                                        │
-│  Client ──→ ZeroDB Server (single-threaded, custom/std)│
+│  Client ──→ ZeroDB Server (event loop, single-threaded cmds)│
 │             WAL opt-in: zerodb_server <port> <wal>     │
 │  Client ──→ Redis + RedisJSON    (multi-threaded)      │
 │                                                        │
@@ -44,14 +44,14 @@
 
 | Test Case | custom ZDB lib | std ZDB lib | custom ZDB server | SQLite JSON1* | RedisJSON | Dragonfly* |
 |-----------|:-------------:|:----------:|:-----------------:|:-----------:|:--------:|:--------:|
-| shallow int | **13 ns** | **15.6 ns** | **3.0 µs** | 8.3 µs | **17.4 µs** | 48.2 µs |
-| shallow string | **13 ns** | **13.1 ns** | **2.5 µs** | ~8.3 µs | **17.4 µs** | 48.2 µs |
-| nested int (2 levels) | **65 ns** | **70 ns** | **2.5 µs** | 8.3 µs | **17.4 µs** | 49.2 µs |
-| nested string (2 levels) | **52 ns** | **55 ns** | **2.7 µs** | ~8.4 µs | **17.2 µs** | 49.4 µs |
-| nested in large (3 levels) | **65 ns** | **70 ns** | **2.6 µs** | 9.1 µs | **17.3 µs** | 49.6 µs |
-| array element (3 levels) | **57 ns** | **55 ns** | **2.5 µs** | 9.2 µs | **17.3 µs** | 49.5 µs |
-| deep path (21 levels) | **295 ns** | **307 ns** | **2.7 µs** | 8.6 µs | **23.8 µs** | 59.9 µs |
-| miss | **18 ns** | **18 ns** | **2.5 µs** | — | **17.2 µs** | 48.5 µs |
+| shallow int | **13 ns** | **15.6 ns** | **2.1 µs** | 8.3 µs | **17.4 µs** | 48.2 µs |
+| shallow string | **13 ns** | **13.1 ns** | **1.7 µs** | ~8.3 µs | **17.4 µs** | 48.2 µs |
+| nested int (2 levels) | **65 ns** | **70 ns** | **1.5 µs** | 8.3 µs | **17.4 µs** | 49.2 µs |
+| nested string (2 levels) | **52 ns** | **55 ns** | **1.4 µs** | ~8.4 µs | **17.2 µs** | 49.4 µs |
+| nested in large (3 levels) | **65 ns** | **70 ns** | **1.5 µs** | 9.1 µs | **17.3 µs** | 49.6 µs |
+| array element (3 levels) | **57 ns** | **55 ns** | **1.5 µs** | 9.2 µs | **17.3 µs** | 49.5 µs |
+| deep path (21 levels) | **295 ns** | **307 ns** | **1.3 µs** | 8.6 µs | **23.8 µs** | 59.9 µs |
+| miss | **18 ns** | **18 ns** | **1.5 µs** | — | **17.2 µs** | 48.5 µs |
 | **Type** | _library_ | _library_ | _server_ | _library_ | _server_ | _server_ |
 
 > *SQLite and Dragonfly columns are from the initial benchmark run and were not
@@ -62,8 +62,8 @@
 
 | Test Case | custom ZDB lib | std ZDB lib | custom ZDB server | RedisJSON |
 |-----------|:-------------:|:----------:|:-----------------:|:--------:|
-| root doc ($) | 18 ns (no WAL) | 18 ns (no WAL) | **1.75 µs** | **15.0 µs** |
-| nested path | 39 ns (no WAL) | 47 ns (no WAL) | **1.79 µs** | **19.1 µs** |
+| root doc ($) | 18 ns (no WAL) | 18 ns (no WAL) | **1.4 µs** | **15.0 µs** |
+| nested path | 39 ns (no WAL) | 47 ns (no WAL) | **1.5 µs** | **19.1 µs** |
 | root doc (WAL) | 18 ns | 18 ns | — | — |
 | nested path (WAL) | 41 ns | 50 ns | — | — |
 | **Type** | _library_ | _library_ | _server_ | _server_ |
@@ -75,16 +75,16 @@
 
 | Metric | custom ZDB lib | std ZDB lib | custom ZDB server | RedisJSON | SQLite JSON1* |
 |--------|:-------------:|:----------:|:-----------------:|:--------:|:-----------:|
-| Wall time | **11.4 ms** | **11.6 ms** | **1284 ms** | **503 ms** | 467 ms |
-| Avg per-op (measured) | 34 ns | 35 ns | 12.7 µs | 24.7 µs | 22.8 µs |
-| Throughput implied | 8.8 M ops/s | 8.6 M ops/s | 78 k ops/s | 199 k ops/s | 214 k ops/s |
+| Wall time | **11.4 ms** | **11.6 ms** | **434 ms** | **503 ms** | 467 ms |
+| Avg per-op (measured) | 34 ns | 35 ns | 20.0 µs | 24.7 µs | 22.8 µs |
+| Throughput implied | 8.8 M ops/s | 8.6 M ops/s | 230 k ops/s | 199 k ops/s | 214 k ops/s |
 | **Parallelism** | _true multi-thread_ | _true multi-thread_ | _serialized by server_ | _multi-threaded_ | _true multi-thread_ |
 
 > Library stress tests use independent in-memory stores per thread — fully
-> parallel. ZeroDB server stress serializes all 5 clients through one
-> accept/handle loop — throughput = 1 / per-op-latency regardless of client
-> count. RedisJSON stress (5 threads) runs against the Redis server. *SQLite
-> figure is from the initial run.
+> parallel. ZeroDB server is event-driven (non-blocking sockets + `poll()`);
+> command execution still serializes one at a time, so throughput =
+> 1 / per-op-latency regardless of client count. RedisJSON stress (5 threads)
+> runs against the Redis server. *SQLite figure is from the initial run.
 
 ## Test Steps
 
@@ -195,17 +195,19 @@ ops each), multi-threaded stress (5 threads × 20k ops).
    The library runs in-process with direct pointer-based JSON access; RedisJSON
    pays a network + protocol round trip on every op.
 
-2. **ZDB Library vs ZDB Server**: **~230x overhead** (13 ns library vs 3.0 µs
+2. **ZDB Library vs ZDB Server**: **~115x overhead** (13 ns library vs ~1.5 µs
    server). The server adds TCP round-trip + serialization for every `JSON.GET`
    response.
 
-3. **ZDB Server vs RedisJSON**: **~6x faster reads** (3.0 µs vs 17.4 µs) and
-   **~8.6x faster writes** (1.75 µs vs 15.0 µs). ZeroDB's minimal
-   single-threaded design has far less per-request overhead.
+3. **ZDB Server vs RedisJSON**: **~12x faster reads** (1.5 µs vs 17.4 µs) and
+   **~10x faster writes** (1.4 µs vs 15.0 µs). ZeroDB's minimal event-driven
+   design has far less per-request overhead.
 
-4. **ZDB Server is single-threaded**: All client connections are handled serially
-   in one `accept()` + `handle_client()` loop. Throughput scales as
-   1/per-op-latency regardless of client count.
+4. **ZDB Server is single-threaded but event-driven**: non-blocking sockets +
+   a `poll()` loop (like Redis's epoll approach, minus the syscall scaling).
+   Command execution still serializes one at a time, so throughput scales as
+   1/per-op-latency regardless of client count — but idle/slow clients no
+   longer stall others (no head-of-line blocking).
 
 5. **Reads are slower than writes** (even in the library): `get()` calls
    `serialize_fast()` to produce a JSON string + `std::string` copy; `set()`
@@ -226,10 +228,11 @@ ops each), multi-threaded stress (5 threads × 20k ops).
    permanently. **Fix**: `TCP_NODELAY` on every accepted server socket and every
    benchmark client socket.
 
-9. **Main-connection deadlock in server stress test**: The single-threaded server
-   blocks in `read_line()` on the main (idle) connection, unable to `accept()`
-   worker connections. **Fix**: `send_cmd("QUIT"); zdb.close();` before spawning
-   worker threads.
+9. **Main-connection deadlock (historical)**: under the old blocking
+   `accept → handle_client` server, an idle main connection starved the accept
+   loop. **Fix** was `send_cmd("QUIT"); zdb.close();` before spawning workers —
+   now obsolete with the `poll()` event loop (idle connections can't block
+   others).
 
 ## Graph
 

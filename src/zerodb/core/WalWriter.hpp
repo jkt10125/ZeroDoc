@@ -15,6 +15,20 @@ public:
     bool start(const char *path)
     {
         m_path = path;
+        // If the file already exists (e.g. after a restart), seed the size so
+        // the first flush doesn't append a redundant second header. A second
+        // header would desync recover() and silently drop the previous run's
+        // records. An empty/absent file keeps m_file_size == 0 so a header is
+        // written on the first flush.
+        m_file_size = 0;
+        FILE *probe = std::fopen(path, "rb");
+        if (probe)
+        {
+            std::fseek(probe, 0, SEEK_END);
+            long size = std::ftell(probe);
+            if (size > 0) m_file_size = (size_t)size;
+            std::fclose(probe);
+        }
         m_running.store(true, std::memory_order_release);
         m_thread = std::thread(&WalWriter::flush_loop, this);
         return true;

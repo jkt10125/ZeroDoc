@@ -288,18 +288,34 @@ benchmarks use `DocumentStore` directly with **no WAL**.
 
 ## Server Architecture
 
-`src/zerodb/server/zerodb_server.cpp` is a **single-threaded** TCP server:
+`src/zerodb/server/zerodb_server.cpp` is a **single-threaded, event-driven** TCP
+server built on a `poll()` loop:
 
 ```
 loop:
-    client_fd = accept(server_fd)      // blocks until a client connects
-    handle_client(client_fd)            // blocks until client sends QUIT
+    poll(listener + all client sockets)     // O(N) scan, blocks until ready
+    accept new connections into the poll set
+    for each ready client socket:
+        read all available bytes (non-blocking)
+        dispatch every complete command line from the buffer
+        queue replies in a per-client output buffer, drain on POLLOUT
+    close clients that sent QUIT or hit EOF once their output is drained
 ```
 
-- One `accept()` + `handle_client()` loop — no threading, no connection pool.
-- All 5 clients in the stress test are **serialized** through this single loop.
-- Throughput is bound by per-op latency regardless of client count
-  (≈ 64 k ops/s at ~15.5 µs per op).
+- All sockets are **non-blocking**; no thread ever blocks on a single client.
+- The kernel + poll set absorb thousands of idle connections at zero ongoing
+  cost — a slow or idle client no longer stalls the others (no head-of-line
+  blocking). Measured: 500 simultaneous connections handled in ~41 ms with no
+  errors.
+- Command **execution** is still single-threaded (one `DocumentStore`, one
+  thread-local arena), so there are no locks and no data races — the poll loop
+  is an I/O strategy, not a threading strategy.
+- Per-client state is a 64 KB read buffer (so pipelined commands are parsed in
+  batch, one `read()` per burst) plus an output buffer drained when the socket
+  is writable. Replies queued before a `QUIT` (or EOF) are flushed before the
+  connection closes.
+- Throughput is bound by per-op latency, not client count; command execution
+  serializes exactly one command at a time.
 
 ### Nagle's Algorithm + Delayed ACK Deadlock
 
@@ -312,17 +328,19 @@ permanently — the server won't send because Nagle waits for an ACK, and the
 client won't ACK because delayed ACK waits for a response.
 
 **Fix**: `setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one))` on:
-- Every accepted server socket (`src/zerodb/server/zerodb_server.cpp:197-198`)
-- Every benchmark client socket (`tests/benchmark.cpp:315-316`)
+- Every accepted server socket (`src/zerodb/server/zerodb_server.cpp`)
+- Every benchmark client socket (`tests/benchmark.cpp`)
 
-### Main-Connection Deadlock
+### Main-Connection Deadlock (historical)
 
-The single-threaded server blocks in `read_line()` on the main connection
-(idle during stress test setup), preventing `accept()` from servicing worker
-connections. All 5 workers block waiting for responses.
+Under the old blocking `accept → handle_client` loop, an idle main connection
+starved the accept loop (blocked in `read_line()`), so worker connections
+couldn't be serviced — the stress test worked around it with
+`send_cmd("QUIT")` before spawning workers.
 
-**Fix**: `send_cmd("QUIT"); zdb.close();` on the main connection before
-spawning worker threads.
+**Obsolete**: with the `poll()` event loop an idle connection occupies a slot
+in the poll set and nothing else — it cannot block other clients. The QUIT
+workaround remains in `tests/benchmark.cpp` but is now harmless.
 
 ---
 
@@ -332,18 +350,18 @@ spawning worker threads.
 |---------|----------------|-----------------|----------------|
 | ZDB Library (custom) | 13 ns | 18 ns | 11.4 ms wall |
 | ZDB Library (std) | 15.6 ns | 18 ns | 11.6 ms wall |
-| ZDB Server (custom) | 3.0 µs | 1.75 µs | 1284 ms wall |
+| ZDB Server (custom) | 1.5 µs | 1.4 µs | 434 ms wall |
 | RedisJSON | 17.4 µs | 15.0 µs | 503 ms wall |
 | SQLite JSON1 | 8.3-9.2 µs (initial run, not re-run) | N/A | 467 ms wall (initial run) |
 | Dragonfly | 48.2-59.9 µs (initial run, not re-run) | 46.6-48.2 µs | N/A |
 
 - Measured on macOS arm64 with `-O2` via `tests/run_all_bench.sh` (single run;
-  machine noise applies). Deep-path reads are ~300 ns (lib) / ~2.7 µs (server).
+  machine noise applies). Deep-path reads are ~300 ns (lib) / ~1.4 µs (server).
 - Reads are slower than writes because `get()` serializes via `serialize_fast()`.
-- The server adds ~230x overhead over the library (TCP + serialize over wire).
-- SQLite and Dragonfly are no longer part of the active suite (SQLite needs an
-  external amalgamation; Dragonfly was removed from `tests/bench_redis.cpp`).
-- ZDB Server and RedisJSON numbers include network RTT; library numbers do not.
+- The server adds ~115x overhead over the library (TCP + serialize over wire).
+- Server stress improved ~3x when the server switched from blocking
+  `accept → handle_client` to the `poll()` event loop (batched reads + no
+  head-of-line blocking).
 
 ---
 

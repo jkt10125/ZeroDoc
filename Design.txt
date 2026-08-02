@@ -10,9 +10,14 @@ Key updates reflected in design.md:
   - DocumentStore uses Vector<Entry> (linear scan), NOT a hash map
   - DocumentStore has zero thread safety (no locks, no atomics)
   - WAL is opt-in (CLI WAL.START or server <port> <wal_path>), NOT active by default
-  - Server is single-threaded; all clients serialized through one accept loop
+  - Server is event-driven (non-blocking sockets + poll()); command execution
+    is single-threaded, so idle/slow clients no longer block the others
   - Nagle's Algorithm + Delayed ACK deadlock fix (TCP_NODELAY)
-  - Main-connection deadlock fix (QUIT before stress test)
+  - Main-connection deadlock fix (QUIT before stress test) is now HISTORICAL —
+    the poll() event loop made it unnecessary
   - Performance table: custom/std lib, server, RedisJSON (active suite); SQLite and
     Dragonfly figures are from the initial run and no longer re-run
-  - Build via Makefile or -I src; see design.md for current commands
+  - Server stress improved ~3x after the poll() event loop (434 ms vs 1284 ms
+    for 5×20k); read p50 dropped ~2x (1.5 µs vs 3.0 µs)
+  - WAL fix: server restart with an existing log no longer writes a redundant
+    second header (m_file_size is seeded from the file size)
