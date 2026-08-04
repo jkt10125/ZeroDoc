@@ -10,7 +10,7 @@ enum class OpCode : uint8_t
     DEL = 1
 };
 
-struct WalEntry
+struct JournalEntry
 {
     OpCode op;
     String<> key;
@@ -19,18 +19,18 @@ struct WalEntry
 };
 
 template <size_t Capacity = 4096>
-class WalRingBuffer
+class JournalRingBuffer
 {
     static_assert((Capacity & (Capacity - 1)) == 0, "Capacity must be power of 2");
 
     struct alignas(64) Slot
     {
         std::atomic<uint64_t> seq{0};
-        WalEntry entry;
+        JournalEntry entry;
     };
 
 public:
-    WalRingBuffer()
+    JournalRingBuffer()
     {
         for (size_t i = 0; i < Capacity; i++)
         {
@@ -38,7 +38,7 @@ public:
         }
     }
 
-    bool try_push(WalEntry &&e)
+    bool try_push(JournalEntry &&e)
     {
         uint64_t tail = m_tail.load(std::memory_order_relaxed);
         Slot &slot = m_buffer[tail & (Capacity - 1)];
@@ -50,7 +50,7 @@ public:
         return true;
     }
 
-    bool try_pop(WalEntry &e)
+    bool try_pop(JournalEntry &e)
     {
         uint64_t head = m_head.load(std::memory_order_relaxed);
         Slot &slot = m_buffer[head & (Capacity - 1)];

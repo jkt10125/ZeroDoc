@@ -1,5 +1,6 @@
 CXX      ?= g++
 CXXFLAGS ?= -std=c++17 -O2
+CXXFLAGS += -MMD -MP
 INCLUDES  = -I src
 LIBS      = -lpthread
 
@@ -58,7 +59,10 @@ $(BIN)/test_comprehensive_std: tests/test_comprehensive.cpp
 $(BIN)/test_server: tests/test_server.cpp
 	$(CXX) $(CXXFLAGS) $(INCLUDES) $< -o $@ $(LIBS)
 
+DEPS = $(BENCH:%=%.d) $(SERVER:%=%.d) $(CLI:%=%.d) $(TESTS:%=%.d) $(BIN)/bench_redis.d
+-include $(DEPS)
+
 .PHONY: all bench server cli test clean
 
 clean:
-	rm -f $(BENCH) $(SERVER) $(CLI) $(TESTS) $(BIN)/bench_redis
+	rm -f $(BENCH) $(SERVER) $(CLI) $(TESTS) $(BIN)/bench_redis $(DEPS)

@@ -82,6 +82,13 @@ public:
             else path += 1;
             if (!*path) { set_doc(key, value); return true; }
         }
+        // Reject paths with empty segments (leading/double/trailing dot)
+        // before touching the document so nothing is half-applied.
+        if (has_empty_segment(path))
+        {
+            destroy_tree(value);
+            return false;
+        }
         return resolve_for_set(doc, path, value);
     }
 
@@ -205,6 +212,19 @@ private:
         return dot ? static_cast<size_t>(dot - path) : std::strlen(path);
     }
 
+    // True if the path contains an empty segment: leading dot, "..", or a
+    // trailing dot. Such paths are malformed and would otherwise create a ""
+    // property (SET) or silently fail to match anything.
+    static bool has_empty_segment(const char *path)
+    {
+        if (*path == '.') return true;
+        size_t n = std::strlen(path);
+        if (n > 0 && path[n - 1] == '.') return true;
+        for (const char *p = path; p[0] && p[1]; p++)
+            if (p[0] == '.' && p[1] == '.') return true;
+        return false;
+    }
+
     static const char *next_segment(const char *path)
     {
         const char *dot = std::strchr(path, '.');
@@ -228,48 +248,10 @@ private:
         return nullptr;
     }
 
-    static bool is_array_index(const char *seg, size_t len, size_t &idx)
-    {
-        const char *s = seg;
-        const char *e = seg + len;
-        if (len > 0 && seg[0] == '[') { s++; if (len > 1 && seg[len-1] == ']') e--; }
-        if (s >= e) return false;
-        idx = 0;
-        for (; s < e; s++)
-        {
-            if (*s < '0' || *s > '9') return false;
-            idx = idx * 10 + (size_t)(*s - '0');
-        }
-        return true;
-    }
-
     static JsonNode *resolve_segment(JsonNode *node, const char *seg, size_t len)
     {
         if (!node) return nullptr;
-        size_t idx;
-        if (is_array_index(seg, len, idx) && node->type == JsonType::Array)
-        {
-            auto &arr = std::get<Vector<JsonNode *>>(node->data);
-            return (idx < arr.size()) ? arr[idx] : nullptr;
-        }
-        JsonNode *n = find_prop(node, seg, len);
-        if (n) return n;
-        const char *brk = static_cast<const char *>(std::memchr(seg, '[', len));
-        if (brk)
-        {
-            size_t p_len = static_cast<size_t>(brk - seg);
-            n = find_prop(node, seg, p_len);
-            if (!n) return nullptr;
-            const char *i_start = brk + 1;
-            size_t i_len = len - p_len - 1;
-            if (i_len > 0 && i_start[i_len - 1] == ']') i_len--;
-            if (is_array_index(i_start, i_len, idx) && n->type == JsonType::Array)
-            {
-                auto &arr = std::get<Vector<JsonNode *>>(n->data);
-                return (idx < arr.size()) ? arr[idx] : nullptr;
-            }
-        }
-        return nullptr;
+        return find_prop(node, seg, len);
     }
 
     static JsonNode *resolve(JsonNode *node, const char *path)
@@ -293,30 +275,23 @@ private:
             size_t len = segment_len(path);
             const char *rest = next_segment(path);
 
+            // Empty segment (leading/double/trailing dot) is never a valid
+            // key: reject instead of creating a "" property and leaking value.
+            if (len == 0)
+            {
+                destroy_tree(value);
+                return false;
+            }
+
             if (!rest)
             {
-                if (node->type == JsonType::Array)
-                {
-                    size_t idx;
-                    if (is_array_index(path, len, idx))
-                    {
-                        auto &arr = std::get<Vector<JsonNode *>>(node->data);
-                        if (idx < arr.size())
-                        {
-                            destroy_tree(arr[idx]);
-                            arr[idx] = value;
-                            return true;
-                        }
-                    }
-                    destroy_tree(value); // out-of-bounds index / named segment on an array
-                    return false;
-                }
                 if (node->type != JsonType::Object)
                 {
                     destroy_tree(value); // leaf node can't host a property
                     return false;
                 }
                 auto &props = std::get<Vector<JsonProperty>>(node->data);
+
                 bool found = false;
                 for (size_t i = 0; i < props.size(); i++)
                 {
@@ -367,23 +342,9 @@ private:
 
             if (!rest)
             {
-                if (node->type == JsonType::Array)
-                {
-                    size_t idx;
-                    if (is_array_index(path, len, idx))
-                    {
-                        auto &arr = std::get<Vector<JsonNode *>>(node->data);
-                        if (idx < arr.size())
-                        {
-                            destroy_tree(arr[idx]);
-                            arr.erase(idx);
-                            return true;
-                        }
-                    }
-                    return false;
-                }
                 if (node->type != JsonType::Object) return false;
                 auto &props = std::get<Vector<JsonProperty>>(node->data);
+
                 for (size_t i = 0; i < props.size(); i++)
                 {
                     if (props[i].key.size() == len &&

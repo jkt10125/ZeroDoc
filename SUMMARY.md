@@ -18,7 +18,7 @@
 │                    Server (network via TCP)            │
 │                                                        │
 │  Client ──→ ZeroDB Server (event loop, single-threaded cmds)│
-│             WAL opt-in: zerodb_server <port> <data_dir>  │
+│             Journal opt-in: zerodb_server <port> <data_dir>  │
 │  Client ──→ Redis + RedisJSON    (multi-threaded)      │
 │                                                        │
 │  All network: TCP latency dominates                    │
@@ -62,13 +62,13 @@
 
 | Test Case | custom ZDB lib | std ZDB lib | custom ZDB server | RedisJSON |
 |-----------|:-------------:|:----------:|:-----------------:|:--------:|
-| root doc ($) | 18 ns (no WAL) | 18 ns (no WAL) | **1.4 µs** | **15.0 µs** |
-| nested path | 39 ns (no WAL) | 47 ns (no WAL) | **1.5 µs** | **19.1 µs** |
-| root doc (WAL) | 18 ns | 18 ns | — | — |
-| nested path (WAL) | 41 ns | 50 ns | — | — |
+| root doc ($) | 18 ns (no journal) | 18 ns (no journal) | **1.4 µs** | **15.0 µs** |
+| nested path | 39 ns (no journal) | 47 ns (no journal) | **1.5 µs** | **19.1 µs** |
+| root doc (journal) | 18 ns | 18 ns | — | — |
+| nested path (journal) | 41 ns | 50 ns | — | — |
 | **Type** | _library_ | _library_ | _server_ | _server_ |
 
-> Library WAL rows exercise the in-process `WalWriter`; the server journal
+> Library journal rows exercise the in-process `JournalWriter`; the server journal
 > (`zerodb_server <port> <data_dir>`) is not benchmarked.
 
 ### Multi-Client Stress Test (5 concurrent clients × 20,000 ops = 100,000 mixed SET/GET/DEL)
@@ -112,7 +112,7 @@ g++ -std=c++17 -O2 -I src -o /tmp/bench_custom tests/benchmark.cpp -lpthread
 ```
 
 Tests: parse throughput, read latency (10 path patterns × 100k ops), write
-latency (no-WAL and with-WAL, 50k ops each), true multi-threaded stress
+latency (no-journal and with-journal, 50k ops each), true multi-threaded stress
 (5 threads, independent stores, 20k ops each).
 
 ### 2. In-Process ZDB Library Benchmark (std)
@@ -129,7 +129,7 @@ g++ -std=c++17 -O2 -I src -o /tmp/bench_std tests/benchmark.cpp -lpthread -DUSE_
 Start server, then run the server benchmark:
 
 ```bash
-# Terminal 1: start server (custom variant; add a WAL path to enable persistence)
+# Terminal 1: start server (custom variant; add a journal path to enable persistence)
 g++ -std=c++17 -O2 -I src -o /tmp/zerodb_server src/zerodb/server/zerodb_server.cpp -lpthread
 /tmp/zerodb_server 6380 &
 
@@ -223,7 +223,7 @@ ops each), multi-threaded stress (5 threads × 20k ops).
    only `String`/`Vector` differ (SSO + arena vs `std::string`/`std::vector`).
    Std is ~5-15% slower on some deep-path reads.
 
-7. **Persistence is opt-in ("WAL")**: CLI via `WAL.START`, server via a second
+7. **Persistence is opt-in (the journal)**: CLI via `JOURNAL.START`, server via a second
    CLI argument (`zerodb_server <port> <data_dir>`). Recovery replays the
    snapshot (if any) plus the active log tail, auto-creating missing root
    documents for nested SETs. Checkpoints periodically snapshot the store and
@@ -255,7 +255,7 @@ ops each), multi-threaded stress (5 threads × 20k ops).
 - `zerodb::stl` — STL-backed variant (`src/zerodb/stl/`): `std::string`,
   `std::vector` wrappers.
 - `src/zerodb/core/` — the single shared copy of `JsonFwd`, `JsonNode`,
-  `JsonParser`, `JsonSerialize`, `DocumentStore`, `WalRingBuffer`, `WalWriter`;
+  `JsonParser`, `JsonSerialize`, `DocumentStore`, `JournalRingBuffer`, `JournalWriter`;
   namespace-agnostic, wrapped into each variant by `all.hpp` via
   `ZERODB_CORE_BEGIN`/`ZERODB_CORE_END`.
 - `get()` — returns `std::string` (serialized JSON via `serialize_fast()`).

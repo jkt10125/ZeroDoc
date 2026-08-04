@@ -13,11 +13,11 @@
 
 ZERODB_CORE_BEGIN
 
-class WalWriter
+class JournalWriter
 {
 public:
-    WalWriter() = default;
-    ~WalWriter() { stop(); }
+    JournalWriter() = default;
+    ~JournalWriter() { stop(); }
 
     bool start(const char *path)
     {
@@ -27,9 +27,10 @@ public:
         // header would desync recover() and silently drop the previous run's
         // records. An empty/absent file keeps m_file_size == 0 so a header is
         // written on the first flush.
+        m_flush_error.store(false, std::memory_order_release);
         seed_file_size();
         m_running.store(true, std::memory_order_release);
-        m_thread = std::thread(&WalWriter::flush_loop, this);
+        m_thread = std::thread(&JournalWriter::flush_loop, this);
         return true;
     }
 
@@ -43,13 +44,20 @@ public:
         flush_all();
     }
 
-    WalRingBuffer<4096> &buffer() { return m_buffer; }
+    JournalRingBuffer<4096> &buffer() { return m_buffer; }
+
+    // True if the most recent flush attempt failed (disk full, I/O error).
+    // Sticky until a flush succeeds again. Writes are rejected while set.
+    bool flush_failed() const
+    {
+        return m_flush_error.load(std::memory_order_acquire);
+    }
 
     // Checkpoint the store. Drains the active log, writes a durable snapshot
     // that covers it, then seals the active log into an archived segment
     // (store.log.<seq>) and starts a fresh active log. Returns the new segment
     // sequence number, or -1 if no snapshot could be written (in which case the
-    // WAL keeps appending to the same active log and nothing was rotated).
+    // Journal keeps appending to the same active log and nothing was rotated).
     //
     // Must be called while no entries are being pushed; the single-threaded
     // server invokes it between command batches.
@@ -222,36 +230,65 @@ private:
         if (m_buffer.is_empty()) return;
 
         FILE *f = std::fopen(m_path.c_str(), "ab");
-        if (!f) return;
+        if (!f)
+        {
+            m_flush_error.store(true, std::memory_order_release);
+            return;
+        }
 
+        bool ok = true;
         if (m_file_size == 0)
         {
             uint32_t magic = 0x5A455230;
             uint16_t version = 1;
-            std::fwrite(&magic, sizeof(magic), 1, f);
-            std::fwrite(&version, sizeof(version), 1, f);
+            ok = std::fwrite(&magic, sizeof(magic), 1, f) == 1 &&
+                 std::fwrite(&version, sizeof(version), 1, f) == 1;
+            if (ok) m_file_size += sizeof(magic) + sizeof(version);
         }
 
-        WalEntry entry;
-        while (m_buffer.try_pop(entry))
+        JournalEntry entry;
+        while (ok && m_buffer.try_pop(entry))
         {
             uint8_t op = static_cast<uint8_t>(entry.op);
             uint16_t key_len = static_cast<uint16_t>(entry.key.size());
             uint16_t path_len = static_cast<uint16_t>(entry.path.size());
             uint32_t value_len = static_cast<uint32_t>(entry.value.size());
 
-            std::fwrite(&op, 1, 1, f);
-            std::fwrite(&key_len, sizeof(key_len), 1, f);
-            std::fwrite(entry.key.c_str(), 1, key_len, f);
-            std::fwrite(&path_len, sizeof(path_len), 1, f);
-            std::fwrite(entry.path.c_str(), 1, path_len, f);
-            std::fwrite(&value_len, sizeof(value_len), 1, f);
-            std::fwrite(entry.value.c_str(), 1, value_len, f);
+            size_t expect = 1 + sizeof(key_len) + key_len +
+                            sizeof(path_len) + path_len +
+                            sizeof(value_len) + value_len;
+            size_t written = std::fwrite(&op, 1, 1, f);
+            written += std::fwrite(&key_len, sizeof(key_len), 1, f) * sizeof(key_len);
+            written += std::fwrite(entry.key.c_str(), 1, key_len, f);
+            written += std::fwrite(&path_len, sizeof(path_len), 1, f) * sizeof(path_len);
+            written += std::fwrite(entry.path.c_str(), 1, path_len, f);
+            written += std::fwrite(&value_len, sizeof(value_len), 1, f) * sizeof(value_len);
+            written += std::fwrite(entry.value.c_str(), 1, value_len, f);
 
-            m_file_size += 1 + 2 + key_len + 2 + path_len + 4 + value_len;
+            if (written != expect)
+            {
+                // Put the failed entry back so nothing is silently dropped;
+                // it is retried (or retained) once the disk recovers.
+                m_buffer.try_push(std::move(entry));
+                ok = false;
+                break;
+            }
+
+            m_file_size += expect;
         }
 
-        std::fflush(f);
+        if (std::fflush(f) != 0) ok = false;
+        if (!ok)
+        {
+            // Discard any partial header/record written past the last good
+            // offset so recovery never replays a truncated record.
+            ::ftruncate(fileno(f), (off_t)m_file_size);
+            m_flush_error.store(true, std::memory_order_release);
+        }
+        else
+        {
+            m_flush_error.store(false, std::memory_order_release);
+        }
         std::fclose(f);
     }
 
@@ -273,7 +310,7 @@ private:
     {
         seed_file_size();
         m_running.store(true, std::memory_order_release);
-        m_thread = std::thread(&WalWriter::flush_loop, this);
+        m_thread = std::thread(&JournalWriter::flush_loop, this);
     }
 
     // ---- Record replay ----
@@ -307,7 +344,7 @@ private:
             for (uint16_t i = 0; i < key_len; i++)
             {
                 char c;
-                if (std::fread(&c, 1, 1, f) != 1) { std::fclose(f); return; }
+                if (std::fread(&c, 1, 1, f) != 1) return;
                 key.push_back(c);
             }
 
@@ -316,7 +353,7 @@ private:
             for (uint16_t i = 0; i < path_len; i++)
             {
                 char c;
-                if (std::fread(&c, 1, 1, f) != 1) { std::fclose(f); return; }
+                if (std::fread(&c, 1, 1, f) != 1) return;
                 path.push_back(c);
             }
 
@@ -325,7 +362,7 @@ private:
             for (uint32_t i = 0; i < value_len; i++)
             {
                 char c;
-                if (std::fread(&c, 1, 1, f) != 1) { std::fclose(f); return; }
+                if (std::fread(&c, 1, 1, f) != 1) return;
                 value.push_back(c);
             }
 
@@ -437,9 +474,10 @@ private:
         return found ? best : (uint32_t)-1;
     }
 
-    WalRingBuffer<4096> m_buffer;
+    JournalRingBuffer<4096> m_buffer;
     std::thread m_thread;
     std::atomic<bool> m_running{false};
+    std::atomic<bool> m_flush_error{false};
     String<> m_path;
     size_t m_file_size = 0;
 };

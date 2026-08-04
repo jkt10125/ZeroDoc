@@ -1,6 +1,8 @@
 #include <charconv>
 #include <cstring>
 #include <cstdint>
+#include <limits>
+#include <system_error>
 
 ZERODB_CORE_BEGIN
 
@@ -37,11 +39,12 @@ struct JsonParser
             return nullptr;
         }
         JsonNode *root = parse_value(s);
-        if (s.error) return nullptr;
+        if (s.error) { destroy_tree(root); return nullptr; }
         skip_whitespace(s);
         if (s.pos < s.end)
         {
             s.error = "Unexpected trailing content";
+            destroy_tree(root);
             return nullptr;
         }
         return root;
@@ -71,6 +74,7 @@ private:
 
     static char advance(State &s)
     {
+        if (s.pos >= s.end) { set_error(s, "Unexpected end of input"); return '\0'; }
         char c = *s.pos;
         s.pos++;
         s.column++;
@@ -94,6 +98,38 @@ private:
     {
         void *mem = Alloc::template allocate<JsonNode>(1);
         return new (mem) JsonNode(type);
+    }
+
+    // Release a (possibly partially-built) tree. Used to avoid leaking the
+    // partial tree when parse() bails out on malformed or trailing input.
+    static void destroy_tree(JsonNode *node)
+    {
+        if (!node) return;
+        switch (node->type)
+        {
+        case JsonType::Object:
+        {
+            auto &props = std::get<Vector<JsonProperty>>(node->data);
+            for (size_t i = 0; i < props.size(); i++)
+            {
+                destroy_tree(props[i].value);
+            }
+            break;
+        }
+        case JsonType::Array:
+        {
+            auto &elems = std::get<Vector<JsonNode *>>(node->data);
+            for (size_t i = 0; i < elems.size(); i++)
+            {
+                destroy_tree(elems[i]);
+            }
+            break;
+        }
+        default:
+            break;
+        }
+        node->~JsonNode();
+        Alloc::deallocate(node);
     }
 
     static JsonNode *parse_value(State &s)
@@ -317,18 +353,32 @@ private:
         }
 
         const char *end = s.pos;
-        JsonNode *node = make_node(JsonType::Number);
+        JsonNode *node = nullptr;
 
         if (is_float)
         {
             double val = 0;
-            std::from_chars(start, end, val);
+            std::from_chars_result res = std::from_chars(start, end, val);
+            if (res.ec != std::errc{} ||
+                val == std::numeric_limits<double>::infinity() ||
+                val == -std::numeric_limits<double>::infinity())
+            {
+                set_error(s, "Number out of range");
+                return nullptr;
+            }
+            node = make_node(JsonType::Number);
             node->data = val;
         }
         else
         {
             int64_t val = 0;
-            std::from_chars(start, end, val);
+            std::from_chars_result res = std::from_chars(start, end, val);
+            if (res.ec != std::errc{})
+            {
+                set_error(s, "Number out of range");
+                return nullptr;
+            }
+            node = make_node(JsonType::Number);
             node->data = val;
         }
         return node;

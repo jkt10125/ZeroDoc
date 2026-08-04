@@ -56,7 +56,7 @@ static uint64_t snap_every_ms()
     return SNAPSHOT_EVERY_MS;
 }
 
-// WAL/checkpoint state (set in main; mutated from dispatch_command and the
+// Journal/checkpoint state (set in main; mutated from dispatch_command and the
 // event loop, both on the single server thread).
 static const char *g_data_dir = nullptr;
 static uint64_t g_ops_since_snapshot = 0;
@@ -141,23 +141,23 @@ static const char *next_token(const char *p, std::string &out) {
 
 // ---- Command dispatch ----
 
-static void wal_push(WalWriter *wal, WalEntry &&e) {
-    if (!wal) return;
-    while (!wal->buffer().try_push(std::move(e)))
+static void journal_push(JournalWriter *journal, JournalEntry &&e) {
+    if (!journal) return;
+    while (!journal->buffer().try_push(std::move(e)))
         std::this_thread::yield();
 }
 
 // Handle one command line. Replies are appended to `out` (flushed by the event
 // loop); QUIT sets `wants_close` so the loop drains and closes.
-static void dispatch_command(const char *p, DocumentStore<> &store, WalWriter *wal,
+static void dispatch_command(const char *p, DocumentStore<> &store, JournalWriter *journal,
                              std::string &out, bool &wants_close) {
     if (*p == '\0' || *p == '#') return;
 
     if (strcmp(p, "PING") == 0 || strcmp(p, "ping") == 0) { out += "PONG\n"; return; }
     if (strcmp(p, "QUIT") == 0 || strcmp(p, "quit") == 0) { wants_close = true; return; }
     if (strcmp(p, "SNAPSHOT") == 0 || strcmp(p, "snapshot") == 0) {
-        if (!g_data_dir || !wal) { out += "ERR no WAL\n"; return; }
-        if (wal->checkpoint(g_data_dir, store) < 0) { out += "ERR checkpoint failed\n"; return; }
+        if (!g_data_dir || !journal) { out += "ERR no journal\n"; return; }
+        if (journal->checkpoint(g_data_dir, store) < 0) { out += "ERR checkpoint failed\n"; return; }
         g_ops_since_snapshot = 0;
         g_last_snapshot_ms = now_ms();
         out += "OK\n";
@@ -182,6 +182,8 @@ static void dispatch_command(const char *p, DocumentStore<> &store, WalWriter *w
         JsonNode *val = JsonParser<>::parse(val_start, std::strlen(val_start));
         if (!val) { out += "ERR invalid JSON\n"; return; }
 
+        if (journal && journal->flush_failed()) { out += "ERR journal unavailable\n"; return; }
+
         if (!store.get_doc(key.c_str())) {
             JsonNode *empty = JsonParser<>::parse("{}", 2);
             store.set_doc(key.c_str(), empty);
@@ -190,7 +192,7 @@ static void dispatch_command(const char *p, DocumentStore<> &store, WalWriter *w
             out += "ERR cannot set path\n"; // val was released by the store
             return;
         }
-        wal_push(wal, WalEntry{OpCode::SET, String<>(key.c_str()), String<>(path.c_str()), String<>(val_start)});
+        journal_push(journal, JournalEntry{OpCode::SET, String<>(key.c_str()), String<>(path.c_str()), String<>(val_start)});
         g_ops_since_snapshot++;
         out += "OK\n";
         return;
@@ -215,9 +217,10 @@ static void dispatch_command(const char *p, DocumentStore<> &store, WalWriter *w
         if (key.empty()) { out += "ERR missing key\n"; return; }
         p = next_token(p, path);
         if (path.empty()) { out += "ERR missing path\n"; return; }
+        if (journal && journal->flush_failed()) { out += "ERR journal unavailable\n"; return; }
         bool ok = store.del(key.c_str(), path.c_str());
         if (ok) {
-            wal_push(wal, WalEntry{OpCode::DEL, String<>(key.c_str()), String<>(path.c_str()), String<>()});
+            journal_push(journal, JournalEntry{OpCode::DEL, String<>(key.c_str()), String<>(path.c_str()), String<>()});
             g_ops_since_snapshot++;
         }
         out += ok ? "OK\n" : "ERR\n";
@@ -275,18 +278,18 @@ static void drain_input(int fd) {
 
 // Drain buffered complete lines. Returns 0 normally, -2 if a line was too
 // long for the command buffer (connection must be closed).
-static int process_lines(Client &c, DocumentStore<> &store, WalWriter *wal) {
+static int process_lines(Client &c, DocumentStore<> &store, JournalWriter *journal) {
     char line[INPUT_CAP];
     ssize_t n;
     while (!c.wants_close && (n = c.rbuf.get_line(line, sizeof(line))) >= 0) {
-        dispatch_command(skip_spaces(line), store, wal, c.out, c.wants_close);
+        dispatch_command(skip_spaces(line), store, journal, c.out, c.wants_close);
     }
     return n < -1 ? -2 : 0;
 }
 
 // Returns false if the connection must be closed now.
-static bool handle_readable(Client &c, DocumentStore<> &store, WalWriter *wal) {
-    if (process_lines(c, store, wal) == -2) {
+static bool handle_readable(Client &c, DocumentStore<> &store, JournalWriter *journal) {
+    if (process_lines(c, store, journal) == -2) {
         c.out += "ERR command too long\n";
         c.wants_close = true;
         return true;
@@ -295,7 +298,7 @@ static bool handle_readable(Client &c, DocumentStore<> &store, WalWriter *wal) {
     while (true) {
         ssize_t n = read_more(c.fd, c.rbuf);
         if (n > 0) {
-            if (process_lines(c, store, wal) == -2) {
+            if (process_lines(c, store, journal) == -2) {
                 c.out += "ERR command too long\n";
                 c.wants_close = true;
                 return true;
@@ -362,16 +365,16 @@ int main(int argc, char **argv) {
     fflush(stderr);
 
     DocumentStore<> store;
-    WalWriter wal;
+    JournalWriter journal;
     g_data_dir = data_dir;
     g_last_snapshot_ms = now_ms();
     if (data_dir)
     {
         mkdir(data_dir, 0755); // ignore EEXIST
-        WalWriter::recover_from_dir(data_dir, store);
+        JournalWriter::recover_from_dir(data_dir, store);
         std::string active_log = std::string(data_dir) + "/store.log";
-        wal.start(active_log.c_str());
-        fprintf(stderr, "ZeroDB WAL enabled: %s\n", data_dir);
+        journal.start(active_log.c_str());
+        fprintf(stderr, "ZeroDB journal enabled: %s\n", data_dir);
         fflush(stderr);
     }
 
@@ -420,13 +423,13 @@ int main(int argc, char **argv) {
             short rev = pfds[i].revents;
 
             if (rev & (POLLERR | POLLNVAL)) { close_client(c); continue; }
-            if (rev & POLLHUP) c.wants_close = true; // peer gone: drain pending replies, then close
             if (rev & POLLIN) {
-                if (!handle_readable(c, store, data_dir ? &wal : nullptr)) { close_client(c); continue; }
+                if (!handle_readable(c, store, data_dir ? &journal : nullptr)) { close_client(c); continue; }
                 if (c.fd < 0) continue;
                 if (!flush_out(c)) { close_client(c); continue; } // opportunistic write
                 update_read_pause(c);
             }
+            if (rev & POLLHUP) c.wants_close = true; // peer gone: process buffered data above, then close
             if (c.fd < 0) continue;
             if (rev & POLLOUT) {
                 if (!flush_out(c)) { close_client(c); continue; }
@@ -447,7 +450,7 @@ int main(int argc, char **argv) {
             if (g_ops_since_snapshot >= snap_every_ops() ||
                 (g_ops_since_snapshot > 0 && (now - g_last_snapshot_ms) >= snap_every_ms()))
             {
-                wal.checkpoint(data_dir, store);
+                journal.checkpoint(data_dir, store);
                 g_ops_since_snapshot = 0;
                 g_last_snapshot_ms = now;
             }

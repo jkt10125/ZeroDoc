@@ -243,7 +243,7 @@ static void stop_server() {
     }
 }
 
-// Simulate a hard crash (no graceful stop, WAL not flushed on exit).
+// Simulate a hard crash (no graceful stop, journal not flushed on exit).
 static void kill_server_9() {
     if (g_server_pid > 0) {
         kill(g_server_pid, SIGKILL);
@@ -1000,7 +1000,7 @@ static void test_slow_reader_backpressure() {
 }
 
 // ============================================================
-// WAL / Checkpoint Tests
+// Journal / Checkpoint Tests
 // ============================================================
 
 static bool file_exists(const char *path) {
@@ -1008,20 +1008,20 @@ static bool file_exists(const char *path) {
 }
 
 // End-to-end checkpoint + hard-crash recovery. Runs on its own port so it can
-// restart the server with a WAL data directory; the suite's plain server is
+// restart the server with a journal data directory; the suite's plain server is
 // stopped first (if we own it) and restored afterwards.
-static void test_wal_checkpoint_kill_restart() {
-    TEST("WAL: checkpoint, kill -9, snapshot+log recovery");
+static void test_journal_checkpoint_kill_restart() {
+    TEST("Journal: checkpoint, kill -9, snapshot+log recovery");
     const bool suite_owns = (g_server_pid > 0);
     const int port = suite_owns ? 7777 : 7778;
     char dir[64];
-    std::sprintf(dir, "/tmp/zd_wal_%d", (int)getpid());
+    std::sprintf(dir, "/tmp/zd_journal_%d", (int)getpid());
 
     if (suite_owns) stop_server();
     system((std::string("rm -rf ") + dir).c_str());
 
     if (!start_server("/tmp/zerodb_server", port, dir)) {
-        printf("SKIP (server with WAL failed to start)\n");
+        printf("SKIP (server with journal failed to start)\n");
         return;
     }
 
@@ -1034,7 +1034,7 @@ static void test_wal_checkpoint_kill_restart() {
         CHECK(c.send_recv("JSON.SET k3 $ {\"c\":3}") && STREQ(c.resp, "OK"), "set k3");
         c.close();
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(200)); // let the WAL flush
+    std::this_thread::sleep_for(std::chrono::milliseconds(200)); // let the journal flush
     kill_server_9();
 
     {
@@ -1046,7 +1046,7 @@ static void test_wal_checkpoint_kill_restart() {
     }
 
     if (!start_server("/tmp/zerodb_server", port, dir)) {
-        printf("SKIP (server with WAL failed to restart)\n");
+        printf("SKIP (server with journal failed to restart)\n");
         return;
     }
     {
@@ -1067,7 +1067,7 @@ static void test_wal_checkpoint_kill_restart() {
         std::remove(snap);
     }
     if (!start_server("/tmp/zerodb_server", port, dir)) {
-        printf("SKIP (server with WAL failed to restart)\n");
+        printf("SKIP (server with journal failed to restart)\n");
         return;
     }
     {
@@ -1093,12 +1093,12 @@ static void test_wal_checkpoint_kill_restart() {
 
 // Auto-checkpoint must fire from the op-count trigger alone (ZERODB_SNAP_OPS
 // env override), independent of the SNAPSHOT command.
-static void test_wal_auto_checkpoint() {
-    TEST("WAL: auto-checkpoint after ZERODB_SNAP_OPS mutations");
+static void test_journal_auto_checkpoint() {
+    TEST("Journal: auto-checkpoint after ZERODB_SNAP_OPS mutations");
     const bool suite_owns = (g_server_pid > 0);
     const int port = suite_owns ? 7777 : 7778;
     char dir[64];
-    std::sprintf(dir, "/tmp/zd_wal_auto_%d", (int)getpid());
+    std::sprintf(dir, "/tmp/zd_journal_auto_%d", (int)getpid());
 
     if (suite_owns) stop_server();
     system((std::string("rm -rf ") + dir).c_str());
@@ -1106,7 +1106,7 @@ static void test_wal_auto_checkpoint() {
     setenv("ZERODB_SNAP_MS", "60000", 1); // disable the time path for this test
 
     if (!start_server("/tmp/zerodb_server", port, dir)) {
-        printf("SKIP (server with WAL failed to start)\n");
+        printf("SKIP (server with journal failed to start)\n");
         unsetenv("ZERODB_SNAP_OPS"); unsetenv("ZERODB_SNAP_MS");
         return;
     }
@@ -1118,7 +1118,7 @@ static void test_wal_auto_checkpoint() {
         CHECK(c.send_recv("JSON.SET k3 $ {\"c\":3}") && STREQ(c.resp, "OK"), "set k3");
         c.close();
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(200)); // let WAL flush + loop tick
+    std::this_thread::sleep_for(std::chrono::milliseconds(200)); // let journal flush + loop tick
     kill_server_9();
 
     {
@@ -1127,7 +1127,7 @@ static void test_wal_auto_checkpoint() {
         CHECK(file_exists(snap), "op-count trigger wrote store.snap");
     }
     if (!start_server("/tmp/zerodb_server", port, dir)) {
-        printf("SKIP (server with WAL failed to restart)\n");
+        printf("SKIP (server with journal failed to restart)\n");
         unsetenv("ZERODB_SNAP_OPS"); unsetenv("ZERODB_SNAP_MS");
         return;
     }
@@ -1155,12 +1155,12 @@ static void test_wal_auto_checkpoint() {
 }
 
 // The time fallback must fire even with a single mutation (ZERODB_SNAP_MS).
-static void test_wal_time_fallback() {
-    TEST("WAL: time fallback checkpoints a quiet burst");
+static void test_journal_time_fallback() {
+    TEST("Journal: time fallback checkpoints a quiet burst");
     const bool suite_owns = (g_server_pid > 0);
     const int port = suite_owns ? 7777 : 7778;
     char dir[64];
-    std::sprintf(dir, "/tmp/zd_wal_time_%d", (int)getpid());
+    std::sprintf(dir, "/tmp/zd_journal_time_%d", (int)getpid());
 
     if (suite_owns) stop_server();
     system((std::string("rm -rf ") + dir).c_str());
@@ -1168,7 +1168,7 @@ static void test_wal_time_fallback() {
     setenv("ZERODB_SNAP_OPS", "100000", 1); // disable the op-count path for this test
 
     if (!start_server("/tmp/zerodb_server", port, dir)) {
-        printf("SKIP (server with WAL failed to start)\n");
+        printf("SKIP (server with journal failed to start)\n");
         unsetenv("ZERODB_SNAP_MS"); unsetenv("ZERODB_SNAP_OPS");
         return;
     }
@@ -1187,7 +1187,7 @@ static void test_wal_time_fallback() {
         CHECK(file_exists(snap), "time fallback wrote store.snap");
     }
     if (!start_server("/tmp/zerodb_server", port, dir)) {
-        printf("SKIP (server with WAL failed to restart)\n");
+        printf("SKIP (server with journal failed to restart)\n");
         unsetenv("ZERODB_SNAP_MS"); unsetenv("ZERODB_SNAP_OPS");
         return;
     }
@@ -1318,10 +1318,10 @@ int main() {
     test_reconnect();
     test_set_across_connections();
 
-    printf("\n=== WAL / Checkpoint ===\n");
-    test_wal_checkpoint_kill_restart();
-    test_wal_auto_checkpoint();
-    test_wal_time_fallback();
+    printf("\n=== Journal / Checkpoint ===\n");
+    test_journal_checkpoint_kill_restart();
+    test_journal_auto_checkpoint();
+    test_journal_time_fallback();
 
     if (g_server_pid > 0) stop_server();
 

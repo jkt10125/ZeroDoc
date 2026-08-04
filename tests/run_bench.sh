@@ -95,8 +95,8 @@ printf "Read P50 (shallow int)          | %-10s ns| %-10s ns| %-10s ns| < 250 ns
 printf "Read P99 (shallow int)          | %-10s ns| %-10s ns| %-10s ns| < 500 ns\n" \
     "$(p99 "$RESULTS_CUSTOM" "shallow int")" "$(p99 "$RESULTS_STD" "shallow int")" "$(p99 "$RESULTS_REDIS" "shallow int")"
 
-# Write P99 (shallow set, no WAL)
-printf "Write P99 (shallow, no WAL)     | %-10s ns| %-10s ns| %-10s ns| < 1200 ns\n" \
+# Write P99 (shallow set, no journal)
+printf "Write P99 (shallow, no journal)     | %-10s ns| %-10s ns| %-10s ns| < 1200 ns\n" \
     "$(grep "shallow set" -A4 "$RESULTS_CUSTOM" 2>/dev/null | grep "p99=" | head -1 | sed -E 's/.*p99=[[:space:]]*([0-9.]+).*/\1/')" \
     "$(grep "shallow set" -A4 "$RESULTS_STD" 2>/dev/null | grep "p99=" | head -1 | sed -E 's/.*p99=[[:space:]]*([0-9.]+).*/\1/')" \
     "$(p99 "$RESULTS_REDIS" "root document")"

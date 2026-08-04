@@ -12,8 +12,8 @@ static const char *skip_spaces(const char *p)
 static void run_repl()
 {
     DocumentStore<> store;
-    WalWriter wal;
-    bool wal_active = false;
+    JournalWriter journal;
+    bool journal_active = false;
 
     fprintf(stdout, "ZeroDB CLI (custom variant). Type QUIT to exit.\n");
     fflush(stdout);
@@ -40,24 +40,24 @@ static void run_repl()
             fprintf(stdout, "  JSON.GET <key> [path]\n");
             fprintf(stdout, "  JSON.DEL <key> <path>\n");
             fprintf(stdout, "  JSON.TYPE <key> [path]\n");
-            fprintf(stdout, "  WAL.START <path>\n");
-            fprintf(stdout, "  WAL.STOP\n");
+            fprintf(stdout, "  JOURNAL.START <path>\n");
+            fprintf(stdout, "  JOURNAL.STOP\n");
             fprintf(stdout, "  QUIT\n");
             continue;
         }
 
-        if (std::strncmp(p, "WAL.START ", 10) == 0)
+        if (std::strncmp(p, "JOURNAL.START ", 14) == 0)
         {
-            const char *path = skip_spaces(p + 10);
-            if (wal_active) wal.stop();
-            wal_active = wal.start(path);
-            fprintf(stdout, "%s\n", wal_active ? "OK" : "FAIL");
+            const char *path = skip_spaces(p + 14);
+            if (journal_active) journal.stop();
+            journal_active = journal.start(path);
+            fprintf(stdout, "%s\n", journal_active ? "OK" : "FAIL");
             continue;
         }
 
-        if (std::strncmp(p, "WAL.STOP", 8) == 0)
+        if (std::strncmp(p, "JOURNAL.STOP", 12) == 0)
         {
-            if (wal_active) { wal.stop(); wal_active = false; }
+            if (journal_active) { journal.stop(); journal_active = false; }
             fprintf(stdout, "OK\n");
             continue;
         }
@@ -88,19 +88,19 @@ static void run_repl()
             {
                 JsonNode *empty = JsonParser<>::parse("{}", 2);
                 store.set_doc(key.c_str(), empty);
-                if (wal_active)
+                if (journal_active)
                 {
-                    WalEntry doc_ce{OpCode::SET, String<>(key.c_str()), String<>(), String<>("{}")};
-                    wal.buffer().try_push(std::move(doc_ce));
+                    JournalEntry doc_ce{OpCode::SET, String<>(key.c_str()), String<>(), String<>("{}")};
+                    journal.buffer().try_push(std::move(doc_ce));
                 }
             }
             store.set(key.c_str(), path_str.c_str(), val);
             fprintf(stdout, "OK\n");
 
-            if (wal_active)
+            if (journal_active)
             {
-                WalEntry e{OpCode::SET, String<>(key.c_str()), String<>(path_str.c_str()), String<>(val_start)};
-                wal.buffer().try_push(std::move(e));
+                JournalEntry e{OpCode::SET, String<>(key.c_str()), String<>(path_str.c_str()), String<>(val_start)};
+                journal.buffer().try_push(std::move(e));
             }
             continue;
         }
@@ -135,10 +135,10 @@ static void run_repl()
             bool ok = store.del(key.c_str(), del_path.c_str());
             fprintf(stdout, "%s\n", ok ? "OK" : "ERR");
 
-            if (ok && wal_active)
+            if (ok && journal_active)
             {
-                WalEntry e{OpCode::DEL, std::move(key), std::move(del_path), String<>()};
-                wal.buffer().try_push(std::move(e));
+                JournalEntry e{OpCode::DEL, std::move(key), std::move(del_path), String<>()};
+                journal.buffer().try_push(std::move(e));
             }
             continue;
         }

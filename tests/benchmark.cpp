@@ -179,12 +179,12 @@ static void bench_read() {
 
 // ---- Write Latency ----
 static void bench_write() {
-    for (int with_wal = 0; with_wal <= 1; with_wal++) {
-        printf("\n--- Write Latency (JSON.SET, %s) ---\n", with_wal ? "with WAL" : "no WAL");
-        WalWriter wal;
-        if (with_wal) {
-            std::remove("/tmp/bench_wal.bin");
-            wal.start("/tmp/bench_wal.bin");
+    for (int with_journal = 0; with_journal <= 1; with_journal++) {
+        printf("\n--- Write Latency (JSON.SET, %s) ---\n", with_journal ? "with journal" : "no journal");
+        JournalWriter journal;
+        if (with_journal) {
+            std::remove("/tmp/bench_journal.bin");
+            journal.start("/tmp/bench_journal.bin");
         }
 
         DocumentStore<> store;
@@ -214,8 +214,8 @@ static void bench_write() {
         }
         s_nested.report("nested set (5 levels, auto-create)", REP);
 
-        if (with_wal) wal.stop();
-        std::remove("/tmp/bench_wal.bin");
+        if (with_journal) journal.stop();
+        std::remove("/tmp/bench_journal.bin");
     }
 }
 

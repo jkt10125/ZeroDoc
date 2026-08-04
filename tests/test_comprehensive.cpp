@@ -677,22 +677,66 @@ static void test_store_set_root()
     PASS();
 }
 
+static void test_store_bracket_paths()
+{
+    DocumentStore<> store;
+    store.set_doc("doc", JsonParser<>::parse(JSON("{\"a\":[1,2,3]}")));
+
+    TEST("bracket path is a literal key, array stays untouched");
+    CHECK(store.set("doc", "a[1]", JsonParser<>::parse(JSON("99"))), "set a[1]");
+    auto &arr = std::get<Vector<JsonNode *>>(store.get_node("doc", "a")->data);
+    CHECK(arr.size() == 3 && std::get<int64_t>(arr[1]->data) == 2, "array untouched");
+    CHECK(store.get_node("doc", "a[1]") != nullptr, "literal a[1] key created");
+    CHECK(std::get<int64_t>(store.get_node("doc", "a[1]")->data) == 99, "a[1]=99");
+    PASS();
+
+    TEST("bracket key round-trips through del as a literal key");
+    CHECK(store.del("doc", "a[1]"), "del literal key");
+    CHECK(store.get_node("doc", "a[1]") == nullptr, "key gone");
+    CHECK(store.get_node("doc", "a") != nullptr, "array remains");
+    PASS();
+
+    TEST("intermediate bracket segment auto-vivifies a literal key");
+    CHECK(store.set("doc", "b[2].x", JsonParser<>::parse(JSON("1"))), "set b[2].x");
+    CHECK(store.get_node("doc", "b[2].x") != nullptr, "nested literal key resolved");
+    auto &p = std::get<Vector<JsonProperty>>(store.get_doc("doc")->data);
+    CHECK(p.size() == 2, "a, b[2] props");
+    PASS();
+}
+
+static void test_store_reject_empty_segments()
+{
+    DocumentStore<> store;
+    store.set_doc("doc", JsonParser<>::parse(JSON("{}")));
+
+    TEST("set leading-dot segment is rejected, no empty key, value freed");
+    CHECK(!store.set("doc", ".x", JsonParser<>::parse(JSON("42"))), "leading dot rejected");
+    auto &p = std::get<Vector<JsonProperty>>(store.get_doc("doc")->data);
+    CHECK(p.size() == 0, "no property created");
+    PASS();
+
+    TEST("set double-dot segment is rejected");
+    CHECK(!store.set("doc", "a..b", JsonParser<>::parse(JSON("1"))), "double dot rejected");
+    CHECK(store.get_node("doc", "a") == nullptr, "a not created");
+    PASS();
+}
+
 // ============================================================
-// WAL Ring Buffer Tests
+// Journal Ring Buffer Tests
 // ============================================================
 
 static void test_ring_basic()
 {
-    WalRingBuffer<4> buf;
+    JournalRingBuffer<4> buf;
 
     TEST("initially empty");
     CHECK(buf.is_empty() && buf.fill_count() == 0, "empty");
     PASS();
 
     TEST("push/pop round-trip");
-    WalEntry e{OpCode::SET, String<>("k"), String<>("p"), String<>("v")};
+    JournalEntry e{OpCode::SET, String<>("k"), String<>("p"), String<>("v")};
     CHECK(buf.try_push(std::move(e)), "push");
-    WalEntry out;
+    JournalEntry out;
     CHECK(buf.try_pop(out), "pop");
     CHECK(out.op == OpCode::SET, "op");
     CHECK(std::strcmp(out.key.c_str(), "k") == 0, "key");
@@ -704,12 +748,12 @@ static void test_ring_basic()
 static void test_ring_wrap()
 {
     TEST("wrap around");
-    WalRingBuffer<4> buf;
-    WalEntry e{OpCode::DEL, String<>("k"), String<>(), String<>()};
+    JournalRingBuffer<4> buf;
+    JournalEntry e{OpCode::DEL, String<>("k"), String<>(), String<>()};
     for (int i = 0; i < 10; i++)
     {
-        CHECK(buf.try_push(WalEntry(e)), "push");
-        WalEntry out;
+        CHECK(buf.try_push(JournalEntry(e)), "push");
+        JournalEntry out;
         CHECK(buf.try_pop(out), "pop");
     }
     CHECK(buf.is_empty(), "empty");
@@ -718,56 +762,56 @@ static void test_ring_wrap()
 
 static void test_ring_full()
 {
-    WalRingBuffer<4> buf;
+    JournalRingBuffer<4> buf;
 
     TEST("full rejection");
-    WalEntry e{OpCode::SET, String<>("k"), String<>(), String<>("v")};
-    CHECK(buf.try_push(WalEntry(e)), "1");
-    CHECK(buf.try_push(WalEntry(e)), "2");
-    CHECK(buf.try_push(WalEntry(e)), "3");
-    CHECK(buf.try_push(WalEntry(e)), "4");
-    CHECK(!buf.try_push(WalEntry(e)), "5 rejected");
+    JournalEntry e{OpCode::SET, String<>("k"), String<>(), String<>("v")};
+    CHECK(buf.try_push(JournalEntry(e)), "1");
+    CHECK(buf.try_push(JournalEntry(e)), "2");
+    CHECK(buf.try_push(JournalEntry(e)), "3");
+    CHECK(buf.try_push(JournalEntry(e)), "4");
+    CHECK(!buf.try_push(JournalEntry(e)), "5 rejected");
     CHECK(buf.is_full(), "full");
     PASS();
 
     TEST("pop then push again");
-    WalEntry out;
+    JournalEntry out;
     CHECK(buf.try_pop(out), "pop");
     CHECK(!buf.is_full(), "not full");
-    CHECK(buf.try_push(WalEntry(e)), "push again");
+    CHECK(buf.try_push(JournalEntry(e)), "push again");
     PASS();
 
     TEST("empty pop");
-    WalRingBuffer<4> buf2;
+    JournalRingBuffer<4> buf2;
     CHECK(!buf2.try_pop(out), "false");
     PASS();
 }
 
 // ============================================================
-// WAL Recovery Tests
+// Journal Recovery Tests
 // ============================================================
 
-static void test_wal_no_file()
+static void test_journal_no_file()
 {
     TEST("recover: no file");
     DocumentStore<> store;
-    WalWriter::recover("/tmp/zzz_nonexistent_wal.bin", store);
+    JournalWriter::recover("/tmp/zzz_nonexistent_journal.bin", store);
     CHECK(store.get_doc("x") == nullptr, "no change");
     PASS();
 }
 
-static void test_wal_set_recovery()
+static void test_journal_set_recovery()
 {
-    const char *path = "/tmp/test_wal_set.bin";
+    const char *path = "/tmp/test_journal_set.bin";
     std::remove(path);
 
     {
-        WalWriter w;
+        JournalWriter w;
         w.start(path);
 
-        WalEntry e1{OpCode::SET, String<>("doc1"), String<>(), String<>("{}")};
-        WalEntry e2{OpCode::SET, String<>("doc1"), String<>("x"), String<>("10")};
-        WalEntry e3{OpCode::SET, String<>("doc1"), String<>("y"), String<>("\"hello\"")};
+        JournalEntry e1{OpCode::SET, String<>("doc1"), String<>(), String<>("{}")};
+        JournalEntry e2{OpCode::SET, String<>("doc1"), String<>("x"), String<>("10")};
+        JournalEntry e3{OpCode::SET, String<>("doc1"), String<>("y"), String<>("\"hello\"")};
         w.buffer().try_push(std::move(e1));
         w.buffer().try_push(std::move(e2));
         w.buffer().try_push(std::move(e3));
@@ -776,7 +820,7 @@ static void test_wal_set_recovery()
 
     TEST("recover SET");
     DocumentStore<> store;
-    WalWriter::recover(path, store);
+    JournalWriter::recover(path, store);
     CHECK(store.get_doc("doc1") != nullptr, "doc1");
     CHECK(std::get<int64_t>(store.get_node("doc1", "x")->data) == 10, "x=10");
     CHECK(std::strcmp(std::get<DefaultString>(store.get_node("doc1", "y")->data).c_str(), "hello") == 0, "y=hello");
@@ -785,35 +829,35 @@ static void test_wal_set_recovery()
     std::remove(path);
 }
 
-static void test_wal_del_recovery()
+static void test_journal_del_recovery()
 {
-    const char *path = "/tmp/test_wal_del.bin";
+    const char *path = "/tmp/test_journal_del.bin";
     std::remove(path);
 
-    // Write SET entries, then DEL, using one WalWriter
+    // Write SET entries, then DEL, using one JournalWriter
     {
-        WalWriter w;
+        JournalWriter w;
         w.start(path);
 
-        WalEntry e1{OpCode::SET, String<>("doc1"), String<>(), String<>("{}")};
-        WalEntry e2{OpCode::SET, String<>("doc1"), String<>("x"), String<>("10")};
-        WalEntry e3{OpCode::SET, String<>("doc1"), String<>("z"), String<>("\"world\"")};
+        JournalEntry e1{OpCode::SET, String<>("doc1"), String<>(), String<>("{}")};
+        JournalEntry e2{OpCode::SET, String<>("doc1"), String<>("x"), String<>("10")};
+        JournalEntry e3{OpCode::SET, String<>("doc1"), String<>("z"), String<>("\"world\"")};
         w.buffer().try_push(std::move(e1));
         w.buffer().try_push(std::move(e2));
         w.buffer().try_push(std::move(e3));
 
-        // Stop then start again to flush and continue with same WalWriter
+        // Stop then start again to flush and continue with same JournalWriter
         w.stop();
         w.start(path);
 
-        WalEntry e4{OpCode::DEL, String<>("doc1"), String<>("x"), String<>()};
+        JournalEntry e4{OpCode::DEL, String<>("doc1"), String<>("x"), String<>()};
         w.buffer().try_push(std::move(e4));
         w.stop();
     }
 
     TEST("recover DEL after SET");
     DocumentStore<> store;
-    WalWriter::recover(path, store);
+    JournalWriter::recover(path, store);
 
     CHECK(store.get_doc("doc1") != nullptr, "doc1");
     // x should be deleted by the DEL entry
@@ -826,9 +870,9 @@ static void test_wal_del_recovery()
     std::remove(path);
 }
 
-static void test_wal_empty_file()
+static void test_journal_empty_file()
 {
-    const char *path = "/tmp/test_wal_empty.bin";
+    const char *path = "/tmp/test_journal_empty.bin";
     std::remove(path);
 
     {
@@ -843,26 +887,26 @@ static void test_wal_empty_file()
 
     TEST("recover: empty file (header only)");
     DocumentStore<> store;
-    WalWriter::recover(path, store);
+    JournalWriter::recover(path, store);
     CHECK(store.get_doc("x") == nullptr, "no doc");
     PASS();
 
     std::remove(path);
 }
 
-static void test_wal_roundtrip()
+static void test_journal_roundtrip()
 {
-    const char *path = "/tmp/test_wal_complex.bin";
+    const char *path = "/tmp/test_journal_complex.bin";
     std::remove(path);
 
     {
-        WalWriter w;
+        JournalWriter w;
         w.start(path);
 
-        WalEntry e1{OpCode::SET, String<>("doc1"), String<>(), String<>("{}")};
-        WalEntry e2{OpCode::SET, String<>("doc2"), String<>(), String<>("{}")};
-        WalEntry e3{OpCode::SET, String<>("doc1"), String<>("a.b.c"), String<>("42")};
-        WalEntry e4{OpCode::SET, String<>("doc2"), String<>("x.y.z"), String<>("\"deep\"")};
+        JournalEntry e1{OpCode::SET, String<>("doc1"), String<>(), String<>("{}")};
+        JournalEntry e2{OpCode::SET, String<>("doc2"), String<>(), String<>("{}")};
+        JournalEntry e3{OpCode::SET, String<>("doc1"), String<>("a.b.c"), String<>("42")};
+        JournalEntry e4{OpCode::SET, String<>("doc2"), String<>("x.y.z"), String<>("\"deep\"")};
         w.buffer().try_push(std::move(e1));
         w.buffer().try_push(std::move(e2));
         w.buffer().try_push(std::move(e3));
@@ -871,14 +915,14 @@ static void test_wal_roundtrip()
         w.stop();
         w.start(path);
 
-        WalEntry e5{OpCode::DEL, String<>("doc1"), String<>("a.b"), String<>()};
+        JournalEntry e5{OpCode::DEL, String<>("doc1"), String<>("a.b"), String<>()};
         w.buffer().try_push(std::move(e5));
         w.stop();
     }
 
     TEST("recover multi-doc with DEL");
     DocumentStore<> recovered;
-    WalWriter::recover(path, recovered);
+    JournalWriter::recover(path, recovered);
 
     CHECK(recovered.get_doc("doc1") != nullptr, "doc1");
     CHECK(recovered.get_node("doc1", "a.b.c") == nullptr, "a.b.c deleted");
@@ -925,11 +969,11 @@ static void test_snapshot_roundtrip()
     store.set_doc("doc1", JsonParser<>::parse(JSON("{\"x\":10}")));
     store.set_doc("doc2", JsonParser<>::parse(JSON("{\"y\":[1,2,3]}")));
 
-    CHECK(WalWriter::write_snapshot(dir, store, 5), "write snapshot");
+    CHECK(JournalWriter::write_snapshot(dir, store, 5), "write snapshot");
 
     DocumentStore<> loaded;
     uint32_t seq = 0;
-    CHECK(WalWriter::load_snapshot(dir, loaded, seq), "load snapshot");
+    CHECK(JournalWriter::load_snapshot(dir, loaded, seq), "load snapshot");
     CHECK(seq == 5, "last_sealed_seq preserved");
     CHECK(loaded.get_doc("doc1") != nullptr, "doc1 loaded");
     CHECK(std::get<int64_t>(loaded.get_node("doc1", "x")->data) == 10, "doc1.x=10");
@@ -952,10 +996,10 @@ static void test_checkpoint_recover_from_dir()
     store.set_doc("doc1", JsonParser<>::parse(JSON("{\"a\":1}")));
     store.set_doc("doc2", JsonParser<>::parse(JSON("{\"b\":2}")));
 
-    WalWriter w;
-    CHECK(w.start(active.c_str()), "wal start");
-    w.buffer().try_push(WalEntry{OpCode::SET, String<>("doc1"), String<>(), String<>("{\"a\":1}")});
-    w.buffer().try_push(WalEntry{OpCode::SET, String<>("doc2"), String<>(), String<>("{\"b\":2}")});
+    JournalWriter w;
+    CHECK(w.start(active.c_str()), "journal start");
+    w.buffer().try_push(JournalEntry{OpCode::SET, String<>("doc1"), String<>(), String<>("{\"a\":1}")});
+    w.buffer().try_push(JournalEntry{OpCode::SET, String<>("doc2"), String<>(), String<>("{\"b\":2}")});
     w.stop(); // flush records into store.log
 
     CHECK(w.checkpoint(dir, store) == 0, "first checkpoint seals seg 0");
@@ -964,11 +1008,11 @@ static void test_checkpoint_recover_from_dir()
 
     // More mutations land in the fresh active log
     store.set_doc("doc3", JsonParser<>::parse(JSON("{\"c\":3}")));
-    w.buffer().try_push(WalEntry{OpCode::SET, String<>("doc3"), String<>(), String<>("{\"c\":3}")});
+    w.buffer().try_push(JournalEntry{OpCode::SET, String<>("doc3"), String<>(), String<>("{\"c\":3}")});
     w.stop(); // flush doc3 into the new store.log
 
     DocumentStore<> recovered;
-    WalWriter::recover_from_dir(dir, recovered);
+    JournalWriter::recover_from_dir(dir, recovered);
     CHECK(recovered.get_doc("doc1") != nullptr &&
           std::get<int64_t>(recovered.get_node("doc1", "a")->data) == 1, "doc1 recovered");
     CHECK(recovered.get_doc("doc2") != nullptr &&
@@ -982,7 +1026,7 @@ static void test_checkpoint_recover_from_dir()
     CHECK(file_exists_c((std::string(dir) + "/store.log.1").c_str()), "store.log.1 sealed");
 
     DocumentStore<> recovered2;
-    WalWriter::recover_from_dir(dir, recovered2);
+    JournalWriter::recover_from_dir(dir, recovered2);
     CHECK(recovered2.get_node("doc3", "c") != nullptr &&
           std::get<int64_t>(recovered2.get_node("doc3", "c")->data) == 3, "doc3 after 2nd checkpoint");
     PASS();
@@ -1000,15 +1044,15 @@ static void test_recover_no_snapshot()
     store.set_doc("doc1", JsonParser<>::parse(JSON("{\"a\":1}")));
     store.set_doc("doc2", JsonParser<>::parse(JSON("{\"b\":2}")));
 
-    WalWriter w;
+    JournalWriter w;
     w.start(active.c_str());
-    w.buffer().try_push(WalEntry{OpCode::SET, String<>("doc1"), String<>(), String<>("{\"a\":1}")});
-    w.buffer().try_push(WalEntry{OpCode::SET, String<>("doc2"), String<>(), String<>("{\"b\":2}")});
+    w.buffer().try_push(JournalEntry{OpCode::SET, String<>("doc1"), String<>(), String<>("{\"a\":1}")});
+    w.buffer().try_push(JournalEntry{OpCode::SET, String<>("doc2"), String<>(), String<>("{\"b\":2}")});
     w.stop();
     CHECK(w.checkpoint(dir, store) == 0, "seal seg 0");
 
     store.set_doc("doc3", JsonParser<>::parse(JSON("{\"c\":3}")));
-    w.buffer().try_push(WalEntry{OpCode::SET, String<>("doc3"), String<>(), String<>("{\"c\":3}")});
+    w.buffer().try_push(JournalEntry{OpCode::SET, String<>("doc3"), String<>(), String<>("{\"c\":3}")});
     w.stop();
 
     // Lose the snapshot (crashed checkpoint / storage loss): recovery must fall
@@ -1016,7 +1060,7 @@ static void test_recover_no_snapshot()
     std::remove((std::string(dir) + "/store.snap").c_str());
 
     DocumentStore<> recovered;
-    WalWriter::recover_from_dir(dir, recovered);
+    JournalWriter::recover_from_dir(dir, recovered);
     CHECK(recovered.get_node("doc1", "a") != nullptr &&
           std::get<int64_t>(recovered.get_node("doc1", "a")->data) == 1, "doc1");
     CHECK(recovered.get_node("doc2", "b") != nullptr &&
@@ -1030,7 +1074,7 @@ static void test_recover_empty_dir()
 {
     TEST("recover: empty/missing dir is a no-op");
     DocumentStore<> store;
-    WalWriter::recover_from_dir("/tmp/zd_no_such_dir_xyz", store);
+    JournalWriter::recover_from_dir("/tmp/zd_no_such_dir_xyz", store);
     CHECK(store.get_doc("x") == nullptr, "no docs");
     PASS();
 }
@@ -1132,18 +1176,20 @@ int main()
     test_store_del();
     test_store_multi_doc();
     test_store_set_root();
+    test_store_bracket_paths();
+    test_store_reject_empty_segments();
 
-    printf("\n=== WAL Ring Buffer Tests ===\n");
+    printf("\n=== Journal Ring Buffer Tests ===\n");
     test_ring_basic();
     test_ring_wrap();
     test_ring_full();
 
-    printf("\n=== WAL Recovery Tests ===\n");
-    test_wal_no_file();
-    test_wal_set_recovery();
-    test_wal_del_recovery();
-    test_wal_empty_file();
-    test_wal_roundtrip();
+    printf("\n=== Journal Recovery Tests ===\n");
+    test_journal_no_file();
+    test_journal_set_recovery();
+    test_journal_del_recovery();
+    test_journal_empty_file();
+    test_journal_roundtrip();
 
     printf("\n=== Snapshot / Checkpoint Tests ===\n");
     test_snapshot_roundtrip();

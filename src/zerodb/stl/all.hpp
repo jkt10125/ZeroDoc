@@ -17,8 +17,8 @@
 #include "../core/JsonNode.hpp"
 #include "../core/JsonParser.hpp"
 #include "../core/JsonSerialize.hpp"
-#include "../core/WalRingBuffer.hpp"
+#include "../core/JournalRingBuffer.hpp"
 #include "../core/DocumentStore.hpp"
-#include "../core/WalWriter.hpp"
+#include "../core/JournalWriter.hpp"
 #undef ZERODB_CORE_BEGIN
 #undef ZERODB_CORE_END

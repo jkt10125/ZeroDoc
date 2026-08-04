@@ -106,14 +106,14 @@ z=$(p99 "$RESULTS_ZDB" "shallow int")
 r=$(p99 "$RESULTS_REDIS" "shallow int")
 printf "Read P99 (shallow)    | %-10s | %-10s | %-10s | %-12s\n" "${c:-N/A}" "${s:-N/A}" "${z:-N/A}" "${r:-N/A}"
 
-# Write P50: shallow (no WAL)
+# Write P50: shallow (no journal)
 c=$(grep "shallow set" -A4 "$RESULTS_CUSTOM" | grep "p50=" | head -1 | sed -E 's/.*p50=[[:space:]]*([0-9.]+).*/\1/')
 s=$(grep "shallow set" -A4 "$RESULTS_STD" | grep "p50=" | head -1 | sed -E 's/.*p50=[[:space:]]*([0-9.]+).*/\1/')
 z=$(p50 "$RESULTS_ZDB" "root document")
 r=$(p50 "$RESULTS_REDIS" "root document")
 printf "Write P50 (shallow)   | %-10s | %-10s | %-10s | %-12s\n" "${c:-N/A}" "${s:-N/A}" "${z:-N/A}" "${r:-N/A}"
 
-# Write P99: shallow (no WAL)
+# Write P99: shallow (no journal)
 c=$(grep "shallow set" -A4 "$RESULTS_CUSTOM" | grep "p99=" | head -1 | sed -E 's/.*p99=[[:space:]]*([0-9.]+).*/\1/')
 s=$(grep "shallow set" -A4 "$RESULTS_STD" | grep "p99=" | head -1 | sed -E 's/.*p99=[[:space:]]*([0-9.]+).*/\1/')
 z=$(p99 "$RESULTS_ZDB" "root document")

@@ -9,7 +9,7 @@ Key updates reflected in design.md:
     namespaces by each variant's all.hpp umbrella header
   - DocumentStore uses Vector<Entry> (linear scan), NOT a hash map
   - DocumentStore has zero thread safety (no locks, no atomics)
-  - WAL is opt-in (CLI WAL.START or server <port> <data_dir>), NOT active by default
+  - Journal is opt-in (CLI JOURNAL.START or server <port> <data_dir>), NOT active by default
   - Server is event-driven (non-blocking sockets + poll()); command execution
     is single-threaded, so idle/slow clients no longer block the others
   - Nagle's Algorithm + Delayed ACK deadlock fix (TCP_NODELAY)
@@ -19,9 +19,9 @@ Key updates reflected in design.md:
     Dragonfly figures are from the initial run and no longer re-run
   - Server stress improved ~3x after the poll() event loop (434 ms vs 1284 ms
     for 5×20k); read p50 dropped ~2x (1.5 µs vs 3.0 µs)
-  - WAL fix: server restart with an existing log no longer writes a redundant
+  - Journal fix: server restart with an existing log no longer writes a redundant
     second header (m_file_size is seeded from the file size)
-  - WAL data dir: store.snap (v2 snapshot) + store.log (active) + store.log.<seq>
+  - Journal data dir: store.snap (v2 snapshot) + store.log (active) + store.log.<seq>
     (sealed, archived segments kept for history). Checkpoint = drain log, fsync
     snapshot, seal+rotate; snapshot is durable before rotation so sealed segments
     are never replayed in steady state. Triggered by ZERODB_SNAP_OPS mutations or

@@ -7,8 +7,8 @@ embedded/latency-sensitive environments.  It provides a Redis-style key–docume
 interface with JSONPath-like nested property access — all in header-only C++17
 with zero external dependencies.
 
-Persistence is **opt-in** and implemented as an *append-only journal* (referred
-to as "WAL" in the code and CLI): the CLI starts it with `WAL.START`, and the
+Persistence is **opt-in** and implemented as an *append-only journal* (named
+`Journal*` in the code and CLI): the CLI starts it with `JOURNAL.START`, and the
 server enables it via a second CLI argument (`zerodb_server <port> <data_dir>`).
 The library itself is always in-memory.
 
@@ -25,7 +25,7 @@ instantiated in **two side-by-side variants** via namespaces:
 | Standard | `zerodb::stl`    | `src/zerodb/stl/`    — `std::string`, `std::vector`        |
 
 The core headers (`JsonFwd`, `JsonNode`, `JsonParser`, `JsonSerialize`,
-`DocumentStore`, `WalRingBuffer`, `WalWriter`) are namespace-agnostic and carry
+`DocumentStore`, `JournalRingBuffer`, `JournalWriter`) are namespace-agnostic and carry
 **no include guards**. Each variant's umbrella header (`all.hpp`) defines
 `ZERODB_CORE_BEGIN` / `ZERODB_CORE_END` to open the variant namespace around the
 core files:
@@ -39,7 +39,7 @@ core files:
 #define ZERODB_CORE_END   } }
 #include "../core/JsonFwd.hpp"  // ...then the shared core, wrapped in the namespace
 #include "../core/JsonNode.hpp"
-// ... DocumentStore.hpp, WalRingBuffer.hpp, WalWriter.hpp ...
+// ... DocumentStore.hpp, JournalRingBuffer.hpp, JournalWriter.hpp ...
 #undef ZERODB_CORE_BEGIN
 #undef ZERODB_CORE_END
 ```
@@ -51,7 +51,7 @@ header's standard-library includes stay at global scope (including
 
 Consequences:
 
-- Both variants expose **identical interfaces** — the parser, store, and WAL
+- Both variants expose **identical interfaces** — the parser, store, and journal
   algorithms are literally the same source, instantiated once per variant.
 - Both variants can **coexist in one translation unit**:
   `zerodb::custom::DocumentStore<>` and `zerodb::stl::DocumentStore<>` side by
@@ -85,7 +85,7 @@ This lets you:
 ├────────────────────────────┴────────────────┤
 │   String / Vector / Allocator               │  Container layer (custom or std)
 ├─────────────────────────────────────────────┤
-│  ┌─ WalWriter ──┐  (opt-in)                 │
+│  ┌─ JournalWriter ──┐  (opt-in)                 │
 │  │  Background   │  Lock-free SPSC ring     │
 │  │  flush thread │  buffer + binary journal │
 │  └───────────────┘                           │
@@ -93,7 +93,7 @@ This lets you:
 ```
 
 > Core + container layers live in `src/zerodb/{core,custom,stl}/`. The journal
-> ("WAL") is instantiated only when explicitly enabled: `WAL.START` in the CLI,
+> (the journal) is instantiated only when explicitly enabled: `JOURNAL.START` in the CLI,
 > or a `data_dir` argument to the server. Without that, the server and
 > benchmarks are purely in-memory.
 
@@ -202,7 +202,7 @@ guards**. Concurrent `set`/`get`/`del` from multiple threads on the same store
 is a data race. Multi-threaded stress tests work because each thread uses its
 **own** `DocumentStore` instance.
 
-### 6. WAL Ring Buffer (`src/zerodb/core/WalRingBuffer.hpp`)
+### 6. Journal Ring Buffer (`src/zerodb/core/JournalRingBuffer.hpp`)
 
 Lock-free single-producer single-consumer ring buffer, inspired by DPDK's
 rte_ring:
@@ -218,7 +218,7 @@ rte_ring:
   slot.seq = tail + 1
   m_tail = tail + 1
   ```
-- **Consumer** (the WAL flush thread):
+- **Consumer** (the journal flush thread):
   ```
   head = m_head
   slot = buffer[head & mask]
@@ -231,7 +231,7 @@ rte_ring:
   always succeed (the consumer starts at head=0, producer at tail=0, and slot
   `i` expects seq `i`).
 
-### 7. WAL Writer (`src/zerodb/core/WalWriter.hpp`) — Opt-in
+### 7. Journal Writer (`src/zerodb/core/JournalWriter.hpp`) — Opt-in
 
 Background thread that drains the ring buffer and appends entries to a binary
 journal file, plus a static `recover()` function for crash recovery. This is a
@@ -240,7 +240,7 @@ to memory and acknowledged *before* its record is flushed, and the file is
 `fflush`-only (no `fsync`) — see the durability note below.
 
 Only the CLI tools (`zerodb_cli_custom.cpp`, `zerodb_cli_std.cpp`)
-instantiate a `WalWriter` when the user runs `WAL.START`. The server
+instantiate a `JournalWriter` when the user runs `JOURNAL.START`. The server
 (`zerodb_server.cpp`) enables the journal via an optional second CLI argument
 (`zerodb_server <port> <data_dir>`); without it the server and all
 benchmarks use `DocumentStore` directly with **no journal**.
@@ -277,7 +277,7 @@ whole in-memory store to disk, then seals the active log into an archived
 segment and starts a fresh one. Old segments are **retained** (not deleted) so
 the archive preserves history; recovery never needs them in steady state.
 
-**Directory layout** (the WAL argument is now a *data directory*):
+**Directory layout** (the journal argument is now a *data directory*):
 
 ```
 <dir>/store.snap        latest full snapshot (v2 format, overwritten each checkpoint)
@@ -297,13 +297,13 @@ The snapshot is written to `store.snap.tmp`, `fsync`ed, atomically
 `rename`d to `store.snap`, then the directory is `fsync`ed — so a crash can
 never leave a torn snapshot visible.
 
-**Checkpoint ordering** (`WalWriter::checkpoint`), all on the single server
+**Checkpoint ordering** (`JournalWriter::checkpoint`), all on the single server
 thread between command batches:
 
 1. `stop()` joins the flush thread and drains the ring into the active log.
 2. Compute `next_seq = max_sealed_seq(dir) + 1`.
 3. `write_snapshot(dir, store, next_seq)` — the snapshot captures the state at
-   the end of the active log. On failure, nothing is rotated and the WAL keeps
+   the end of the active log. On failure, nothing is rotated and the journal keeps
    appending (safe back-off).
 4. Rename `store.log` → `store.log.<next_seq>`, start a fresh active log.
 
@@ -458,7 +458,7 @@ Or compile directly:
 g++ -std=c++17 -O2 -I src tests/test_comprehensive.cpp -o /tmp/test_custom -lpthread && /tmp/test_custom
 g++ -std=c++17 -O2 -I src -DUSE_STD tests/test_comprehensive.cpp -o /tmp/test_std -lpthread && /tmp/test_std
 
-# Server (custom / std), with optional WAL data directory
+# Server (custom / std), with optional journal data directory
 g++ -std=c++17 -O2 -I src src/zerodb/server/zerodb_server.cpp -o /tmp/zerodb_server -lpthread
 /tmp/zerodb_server 6380
 /tmp/zerodb_server 6380 /tmp/zerodb_data     # enable persistence (snapshot + journal archive)
@@ -480,7 +480,7 @@ g++ -std=c++17 -O2 -I src src/zerodb/cli/zerodb_cli_std.cpp -lpthread -o /tmp/ze
 if a build looks stale, `touch` the edited source before running `make`.
 
 ```bash
-touch src/zerodb/core/WalWriter.hpp src/zerodb/core/DocumentStore.hpp \
+touch src/zerodb/core/JournalWriter.hpp src/zerodb/core/DocumentStore.hpp \
       src/zerodb/server/zerodb_server.cpp tests/test_comprehensive.cpp tests/test_server.cpp
 make server test        # builds /tmp/zerodb_server(_std) + the 3 test binaries
 
@@ -511,8 +511,8 @@ JSON.SET   doc key.path "value"   — Set a value at a dot-path
 JSON.GET   doc key.path           — Get a value at a dot-path
 JSON.DEL   doc key.path           — Delete a property at a dot-path
 JSON.TYPE  doc key.path           — Return the JSON type of a value
-WAL.START  /path/to/wal.bin       — Start persistence journal flush (opt-in)
-WAL.STOP                          — Stop journal flush
+JOURNAL.START  /path/to/journal.bin — Start persistence journal flush (opt-in)
+JOURNAL.STOP                          — Stop journal flush
 HELP                              — Print command summary
 QUIT                              — Exit
 ```
@@ -549,8 +549,17 @@ OK
 
 | Pattern | Meaning |
 |---------|---------|
-| `$` | Root of the document |
+| `$` (or an empty path) | Root of the document |
 | `$.name` or `name` | Property `name` |
-| `$.users.0` or `users.0` | First element of array `users` |
-| `$.users[0].name` | Property `name` of first user |
+| `$.a.b` or `a.b` | Nested property `b` under `a` |
+| `a[1]` | Property **literally named** `a[1]` — brackets are ordinary key characters |
 | `$` prefix can be omitted | `JSON.GET users $.alice` ≡ `JSON.GET users alice` |
+
+**Arrays are opaque.** There is no element addressing: `users.0` and
+`users[0].name` do **not** index into an array. Paths into an array fail
+(`ERR cannot set path` on SET, `null` on GET). To change part of an array,
+replace the array as a whole, e.g. `JSON.SET users $ [1,2,3]`. Missing
+intermediate keys are auto-created as `{}` only on objects; empty segments
+(leading/double/trailing dot) are rejected.
+
+See `USAGE.md` for the full usage guide.
